@@ -21,12 +21,6 @@ struct FitMethodSpec {
     bool run_with_forced_lambda;
 };
 
-struct FitCriterionSpec {
-    std::string name;
-    std::string seq_type;
-    bool enabled;
-};
-
 int test_2();
 
 int main() {
@@ -38,7 +32,7 @@ int test_2() {
 
     // ==================== 1. PARAMETRI GENERALI SIMULAZIONE ====================
 
-    const std::string trial_number = "3";
+    const std::string trial_number = "7";
     const unsigned int L = 10;
     const double domain_area = static_cast<double>(L * L);
 
@@ -56,7 +50,7 @@ int test_2() {
     cfg.random_seed = 37;
     cfg.random_seed_p = 17;
     cfg.random_seed_A = 23;
-    cfg.tol = 1e-4;
+    cfg.tol = 1e-4;              // hetero8: tolleranza relativa delta sulle varianze; hetero: tolleranza sulla funzione obiettivo
     cfg.max_iter = 50;
     cfg.verbose = false;
     cfg.init_with_residuals = init_with_residuals;
@@ -64,12 +58,6 @@ int test_2() {
     // ==================== 3. SELEZIONE MODELLI DA FITTARE ======================
 
     const bool hetero_fit     = false;
-    const bool hetero2_fit    = false;
-    const bool hetero3_fit    = false;
-    const bool hetero4_fit    = false;
-    const bool hetero5_fit    = false;
-    const bool hetero6_fit    = false;
-    const bool hetero7_fit    = false;
     const bool naive_fit      = true;
     const bool only_point_fit = true;
     const bool only_area_fit  = true;
@@ -80,45 +68,19 @@ int test_2() {
     const double lambda_forced = 0.01;
 
     const bool force_hetero  = false;
-    const bool force_hetero2 = false;
-    const bool force_hetero3 = false;
-    const bool force_hetero4 = false;
-    const bool force_hetero5 = false;
-    const bool force_hetero6 = false;
-    const bool force_hetero7 = false;
     const bool force_naive   = false;
 
-    // ==================== 5. SELEZIONE CRITERI PER IL FIT ======================
+    // ==================== 5. CRITERIO PER IL FIT (GCV) ========================
 
-    const bool run_gcv   = true;  const std::string gcv_seq_type   = "fine";
-    const bool run_cv    = false;  const std::string cv_seq_type    = "fine";
-    const bool run_aicc  = false;  const std::string aicc_seq_type  = "fine";
-    const bool run_gfaic = false;  const std::string gfaic_seq_type = "fine";
-    const bool run_rcv   = false;  const std::string rcv_seq_type   = "fine";
-    const bool run_fpe   = false;  const std::string fpe_seq_type   = "fine";
+    const std::string gcv_seq_type = "fine";
 
     // ==================== POPOLAMENTO AUTOMATICO TABELLE =======================
 
     std::vector<FitMethodSpec> methods = {
         {"hetero",     hetero_fit,     force_hetero},
-        {"hetero2",    hetero2_fit,    force_hetero2},
-        {"hetero3",    hetero3_fit,    force_hetero3},
-        {"hetero4",    hetero4_fit,    force_hetero4},
-        {"hetero5",    hetero5_fit,    force_hetero5},
-        {"hetero6",    hetero6_fit,    force_hetero6},
-        {"hetero7",    hetero7_fit,    force_hetero7},
         {"naive",      naive_fit,      force_naive},
         {"only_point", only_point_fit, false},
         {"only_area",  only_area_fit,  false}
-    };
-
-    std::vector<FitCriterionSpec> criteria = {
-        {"gcv",   gcv_seq_type,   run_gcv},
-        {"cv",    cv_seq_type,    run_cv},
-        {"aicc",  aicc_seq_type,  run_aicc},
-        {"gfaic", gfaic_seq_type, run_gfaic},
-        {"rcv",   rcv_seq_type,   run_rcv},
-        {"fpe",   fpe_seq_type,   run_fpe}
     };
 
     // ==================== SETUP MESH E FISICA ==================================
@@ -195,31 +157,23 @@ int test_2() {
             std::cout << "Running " << m.name << " fit..." << std::endl;
 
             std::string out_dir = sim_dir + m.name + "/";
+            ensure_dir(out_dir);
             bool is_single_variance = (m.name == "naive" || m.name == "only_point" || m.name == "only_area");
 
-            for (const auto& crit : criteria) {
+            std::string tag = "gcv_" + gcv_seq_type;
+            double lambda_opt = read_scalar(out_dir + "lambda_opt_" + tag + ".csv");
 
-                if (!crit.enabled) continue;
+            auto t_start = std::chrono::high_resolution_clock::now();
+            auto res = dispatch_model(m.name, n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_opt, cfg);
+            auto t_end = std::chrono::high_resolution_clock::now();
+            elapsed_s = std::chrono::duration<double>(t_end - t_start).count();
 
-                std::string lambda_file = out_dir + "lambda_opt_" + crit.name + "_" + crit.seq_type + ".csv";
-                double lambda_opt = read_scalar(lambda_file);
-
-                auto t_start = std::chrono::high_resolution_clock::now();
-
-                auto res = dispatch_model(m.name, n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_opt, cfg);
-
-                auto t_end = std::chrono::high_resolution_clock::now();
-                elapsed_s = std::chrono::duration<double>(t_end - t_start).count(); 
-
-                save_fit_results(out_dir, crit.name, res, is_single_variance);
-
-                std::string tag = crit.name + "_" + crit.seq_type;
-                save_scalar(out_dir + "time_run_" + tag + ".csv", elapsed_s);
-
-            }
+            save_fit_results(out_dir, "gcv", res, is_single_variance);
+            save_scalar(out_dir + "time_run_" + tag + ".csv", elapsed_s);
 
             if (force_lambda && m.run_with_forced_lambda) {
                 std::string forced_dir = sim_dir + m.name + "_forced/";
+                ensure_dir(forced_dir);
                 auto res_forced = dispatch_model(m.name, n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_forced, cfg);
                 save_fit_results(forced_dir, "", res_forced, is_single_variance);
             }

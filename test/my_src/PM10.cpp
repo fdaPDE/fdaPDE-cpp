@@ -72,7 +72,7 @@ int run_pm10_cosp() {
     cfg.random_seed = 37;
     cfg.random_seed_p = 17;
     cfg.random_seed_A = 23;
-    cfg.tol = 1e-4;
+    cfg.tol = 1e-4;              // hetero8: tolleranza relativa delta sulle varianze; hetero: tolleranza sulla funzione obiettivo
     cfg.max_iter = 50;
     cfg.verbose = false;
     cfg.init_with_residuals = false;
@@ -91,6 +91,12 @@ int run_pm10_cosp() {
     const double lasco_step_default = 0.50;
     const double fine_step_default  = 0.05;
     const double fine_half_window_xu = 1.0;
+
+    // Mappa Phi(rho) per hetero8 (diagnostica del punto fisso, scritta in hetero8/rho_map.csv): griglia
+    // rho = rho_hat * 10^e, con rho_hat stimato da hetero8 ed e da rho_map_bounds.first a .second a passo rho_map_step
+    const bool run_rho_map = false;
+    const std::pair<double, double> rho_map_bounds = {-2.0, 2.0};
+    const double rho_map_step = 0.25;
 
     std::map<std::string, std::pair<double, double>> fine_bounds_gcv = {
         {"naive",      {-7.0, -5.0}},
@@ -125,6 +131,7 @@ int run_pm10_cosp() {
     std::vector<int> fold_ids(n);
     std::ifstream file_folds(data_dir + "fold_ids.csv");
     for (unsigned int idx = 0; idx < n; ++idx) file_folds >> fold_ids[idx];
+    if (!file_folds) throw std::runtime_error("cannot read " + std::to_string(n) + " fold ids from " + data_dir + "fold_ids.csv");
     file_folds.close();
 
     sparse_matrix_t Psi_point = internals::point_basis_eval(Vh, l_point.geometry<0>());
@@ -161,6 +168,7 @@ int run_pm10_cosp() {
         if (!m.enabled) continue;
         std::cout << "\nRunning model: " << m.name << " (GCV)..." << std::endl;
         std::string out_dir = results_dir + m.name + "/";
+        ensure_dir(out_dir);
         bool is_single_variance = (m.name == "naive" || m.name == "only_point" || m.name == "only_area");
 
         double best_lambda = 0.0;
@@ -185,6 +193,17 @@ int run_pm10_cosp() {
             save_scalar(out_dir + "time_" + tag + ".csv", elapsed_s);
 
             save_fit_results(out_dir, "gcv", res_xu, false);
+
+            if (run_rho_map) {
+                std::cout << "  --- Mappa Phi(rho)..." << std::endl;
+                const double rho_hat = res_xu.sigma_sq_p / res_xu.sigma_sq_A;
+                std::vector<double> rho_seq = build_log10_seq(rho_map_bounds.first, rho_map_bounds.second, rho_map_step);
+                for (double& r : rho_seq) r *= rho_hat;
+                matrix_t rho_map = xu_rho_map(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, rho_seq,
+                                              lasco_bounds_default, lasco_step_default,
+                                              fine_half_window_xu, fine_step_default, cfg);
+                write_csv(out_dir + "rho_map.csv", rho_map, xu_rho_map_colnames);
+            }
         } else {
             auto t_sel_start = std::chrono::high_resolution_clock::now();
 
@@ -197,14 +216,14 @@ int run_pm10_cosp() {
 
             vector_t scores(lambda_seq.size());
             for (size_t i = 0; i < lambda_seq.size(); ++i) {
-                scores[i] = evaluate_criterion("gcv", m.name, n_points, n_areal, n_dofs,
-                                               D_matrix, Psi, R1, R0, y, u, lambda_seq[i],
-                                               fold_ids, n_folds, cfg);
+                scores[i] = gcv_score(m.name, n_points, n_areal, n_dofs,
+                                      D_matrix, Psi, R1, R0, y, u, lambda_seq[i], cfg);
             }
 
             Eigen::Index min_idx;
             scores.minCoeff(&min_idx);
             best_lambda = lambda_seq[min_idx];
+            warn_lambda_at_edge(best_lambda, lambda_seq, m.name);
 
             auto t_sel_end = std::chrono::high_resolution_clock::now();
             double elapsed_sel_s = std::chrono::duration<double>(t_sel_end - t_sel_start).count();
@@ -297,16 +316,15 @@ int run_pm10_cosp() {
                                                     cfg, dummy_seq);
                     f_fold = res_fold.f;
                 } else {
-                    std::vector<int> dummy_folds(n_tr, 1);
                     vector_t fold_gcv_scores(lambda_seq.size());
                     for (size_t i = 0; i < lambda_seq.size(); ++i) {
-                        fold_gcv_scores[i] = evaluate_criterion("gcv", m.name, n_p_tr, n_a_tr, n_dofs,
-                                                                D_tr, Psi_tr, R1, R0, y_tr, u, lambda_seq[i],
-                                                                dummy_folds, n_folds, cfg);
+                        fold_gcv_scores[i] = gcv_score(m.name, n_p_tr, n_a_tr, n_dofs,
+                                                       D_tr, Psi_tr, R1, R0, y_tr, u, lambda_seq[i], cfg);
                     }
                     Eigen::Index min_fold_idx;
                     fold_gcv_scores.minCoeff(&min_fold_idx);
                     double lambda_fold_opt = lambda_seq[min_fold_idx];
+                    warn_lambda_at_edge(lambda_fold_opt, lambda_seq, m.name + " (fold " + std::to_string(k) + ")");
 
                     auto res_fold = dispatch_model(m.name, n_p_tr, n_a_tr, n_dofs, D_tr, Psi_tr, R1, R0, y_tr, u, lambda_fold_opt, cfg);
                     f_fold = res_fold.f;

@@ -5,12 +5,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace fdapde;
@@ -20,6 +24,7 @@ using sparse_matrix_t = Eigen::SparseMatrix<double>;
 using fdapde::GridSearch;
 
 enum class EdfTarget { Global, Points, Areal };
+
 
 /********************************************* HELPER FUNCTIONS *********************************************/
 
@@ -171,26 +176,26 @@ inline std::vector<double> build_log10_seq(double exp_min, double exp_max, doubl
 
 inline void save_scalar(const std::string& filepath, double val) {
     std::ofstream f(filepath);
-    if (f.is_open()) {
-        f << std::setprecision(16) << val << "\n";
-        f.close();
-    }
+    if (!f.is_open()) throw std::runtime_error("save_scalar: cannot write " + filepath);
+    f << std::setprecision(16) << val << "\n";
 }
 
 inline double read_scalar(const std::string& filepath) {
     double val = 0.0;
     std::ifstream f(filepath);
-    if (f.is_open()) {
-        f >> val;
-        f.close();
-    }
+    if (!(f >> val)) throw std::runtime_error("read_scalar: cannot read a number from " + filepath);
     return val;
 }
 
-// Calcola la somma delle 4 tracce presenti in f_i(lambda) nella formula (39) di Xu:
+// Crea la cartella di output se manca: write_csv di fdaPDE, se la cartella non esiste, non scrive nulla e non avvisa
+inline void ensure_dir(const std::string& dir) {
+    std::filesystem::create_directories(dir);
+}
+
+// Calcola edf_i(lambda), somma delle 4 tracce (report, eq. edf; Xu 2009, eq. 39):
 // tr(N_lambda^{-1} N_i) + lambda * tr(C N_lambda^{-1} N_i)
 // + lambda^2 * tr(C^2 N_lambda^{-1} N_i) + lambda^3 * tr(C^3 N_lambda^{-1} N_i)
-// dove C = N_lambda^{-1} P, P = R1^T R0^{-1} R1 e N_i = Psi_i^T D_i W_i Psi_i.
+// dove C = N_lambda^{-1} P, P = R1^T R0^{-1} R1 e N_i = Psi_i^T [WD]_ii Psi_i / (n|D|).
 template <typename D_matrixType, typename W_type, typename InvAType>
 double edf_xu_block(const D_matrixType& D_matrix, const W_type& W, const sparse_matrix_t& Psi,
                     const sparse_matrix_t& R1, int n_dofs, const InvAType& invA,
@@ -243,7 +248,17 @@ double edf_xu_block(const D_matrixType& D_matrix, const W_type& W, const sparse_
     return tr_sum / static_cast<double>(r);
 }
 
-// Valuta la funzione obiettivo del GCV pesato V(lambda, W_rho) secondo l'eq. (28a) di Xu
+// Errore se la fattorizzazione SparseLU non e' riuscita (per esempio matrice singolare a un lambda estremo): senza questo
+// controllo i solve successivi restituirebbero risultati sbagliati senza alcun avviso
+inline void check_factorization(const Eigen::SparseLU<sparse_matrix_t>& lu, const std::string& caller, double lambda) {
+    if (lu.info() != Eigen::Success) {
+        std::ostringstream msg;
+        msg << caller << ": SparseLU factorization failed at lambda = " << lambda << " (" << lu.lastErrorMessage() << ")";
+        throw std::runtime_error(msg.str());
+    }
+}
+
+// GCV pesata V(lambda | rho) (report, eq. gcv; Xu 2009, eq. 28a)
 inline double compute_xu_weighted_gcv(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
                                       double domain_area, const sparse_matrix_t& D_matrix,
                                       const sparse_matrix_t& Psi, const sparse_matrix_t& R1,
@@ -255,6 +270,7 @@ inline double compute_xu_weighted_gcv(unsigned int n_points, unsigned int n_area
 
     SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
     Eigen::SparseLU<sparse_matrix_t> invA(A);
+    check_factorization(invA, "compute_xu_weighted_gcv", lambda);
 
     vector_t rhs = vector_t::Zero(2 * n_dofs);
     rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
@@ -262,10 +278,10 @@ inline double compute_xu_weighted_gcv(unsigned int n_points, unsigned int n_area
 
     vector_t f = invA.solve(rhs).topRows(n_dofs);
 
-    // Residui regolarizzati r(lambda, W_rho) = (I - H(lambda, W_rho)) * y (eq. 28c)
+    // Residui non corretti r = (I - S) y (Xu 2009, eq. 28c)
     vector_t r_vec = y - Psi * f;
 
-    // Numeratore pesato: (1/n) * r^T * W_rho * r, con W_rho = diag(I_np, rho * D_a)
+    // Numeratore: r^T W D r, con W = diag(I, rho I) e D = diag(I, D_a)
     double r_W_r = 0.0;
     if (n_points > 0) {
         r_W_r += r_vec.head(n_points).squaredNorm();
@@ -274,7 +290,7 @@ inline double compute_xu_weighted_gcv(unsigned int n_points, unsigned int n_area
         r_W_r += rho * (r_vec.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
     }
 
-    // Traccia di H(lambda, W_rho) (eq. 28b)
+    // tr S (Xu 2009, eq. 28b)
     double tr_H = edf(D_matrix, W, Psi, n_dofs, invA, EdfTarget::Global, n_points, 100, random_seed);
     double tr_I_minus_H = static_cast<double>(n) - tr_H;
 
@@ -282,13 +298,48 @@ inline double compute_xu_weighted_gcv(unsigned int n_points, unsigned int n_area
         return std::numeric_limits<double>::max();
     }
 
-    // V(lambda, W_rho) = [(1/n) * r^T W_rho r] / [(1/n) * tr(I - H)]^2 (eq. 28a)
+    // V(lambda | rho) = [(1/n) r^T W D r] / [(1/n) tr(I - S)]^2
     double num = r_W_r / static_cast<double>(n);
     double den = (tr_I_minus_H / static_cast<double>(n)) * (tr_I_minus_H / static_cast<double>(n));
     return num / den;
 }
 
+// Errore se il forcing u non e' nullo: la correzione del bias dei residui (xu_variance_step) vale solo per u = 0
+// (report, Section 4.1)
+inline void check_zero_forcing(const vector_t& u, const std::string& caller) {
+    if ((u.array() != 0.0).any()) {
+        throw std::invalid_argument(caller + ": the bias correction of the residuals is implemented only for a zero forcing term (u = 0).");
+    }
+}
 
+// Errore se n_i - edf_i <= 0. Il valore esatto e' sempre >= 0 (report, Proposition 2) e vale 0 solo se il supporto i e'
+// interpolato; la stima di Hutchinson di edf_i puo' invece superare n_i quando n_i - edf_i e' sotto l'errore Monte Carlo
+inline void check_rdf(double rdf, const std::string& name, double lambda, double rho) {
+    if (!(rdf > 0.0)) {
+        std::ostringstream msg;
+        msg << "xu_variance_step: " << name << " = " << rdf << " <= 0 at lambda = " << lambda << ", rho = " << rho
+            << ". The exact value is >= 0: the data of this support are (almost) interpolated and the Hutchinson estimate"
+            << " of the effective degrees of freedom is not reliable. Use a larger lambda or more probes.";
+        throw std::runtime_error(msg.str());
+    }
+}
+
+// Griglia fine di lambda centrata in lambda (in log10, semiampiezza half_window), troncata ai limiti della griglia lasca
+inline std::vector<double> build_fine_seq(double lambda, const std::pair<double, double>& bounds, double half_window, double step) {
+    double log10_center = std::log10(lambda);
+    double exp_min = std::max(bounds.first,  log10_center - half_window);
+    double exp_max = std::min(bounds.second, log10_center + half_window);
+    return build_log10_seq(exp_min, exp_max, step);
+}
+
+// Avviso se lambda cade su un estremo della griglia lambda_seq: il minimo della GCV potrebbe stare fuori dalla griglia
+inline void warn_lambda_at_edge(double lambda, const std::vector<double>& lambda_seq, const std::string& who) {
+    const double log10_lambda = std::log10(lambda);
+    if (log10_lambda <= std::log10(lambda_seq.front()) + 1e-9 || log10_lambda >= std::log10(lambda_seq.back()) - 1e-9) {
+        std::cout << "  WARNING " << who << ": lambda = " << lambda << " is at the edge of the grid ["
+                  << lambda_seq.front() << ", " << lambda_seq.back() << "]" << std::endl;
+    }
+}
 
 /************************************************** STRUCTS **************************************************/
 
@@ -309,6 +360,14 @@ struct HeteroSRPDEResults {
     double lambda_opt = 0.0;
     vector_t gcv_scores = {};
     std::vector<double> lambda_history = {};
+    // Diagnostica del passo delle varianze di run_hetero8_srpde, una voce per iterazione (report, Section 4)
+    std::vector<double> rho_history = {};        // rho aggiornato
+    std::vector<double> rss_bar_p_history = {};  // r_bar^(p)T r_bar^(p)
+    std::vector<double> rss_bar_a_history = {};  // r_bar^(a)T D_a r_bar^(a)
+    std::vector<double> edf_p_history = {};      // edf_p(lambda)
+    std::vector<double> edf_a_history = {};      // edf_a(lambda)
+    std::vector<double> rdf_p_history = {};      // n_p - edf_p(lambda)
+    std::vector<double> rdf_a_history = {};      // n_a - edf_a(lambda)
 };
 
 struct NaiveSRPDEResults {
@@ -324,28 +383,28 @@ struct ModelConfig {
     unsigned int random_seed_p = 17;
     unsigned int random_seed_A = 23;
     unsigned int random_seed = 37;
-    double tol = 1e-6;
+    double tol = 1e-4;            // run_hetero8_srpde: tolleranza RELATIVA delta, max_i |sigma_i^2(k+1) - sigma_i^2(k)| / sigma_i^2(k) <= delta;
+                                  // run_hetero_srpde: tolleranza assoluta sulla funzione obiettivo
     unsigned int max_iter = 50;
     bool verbose = false;
-    bool init_with_residuals = true;
+    bool init_with_residuals = false;
 };
 
-
-// 2) Dichiarazioni anticipate:
-inline HeteroSRPDEResults dispatch_model(const std::string& method,
-                                         unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                                         const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                                         const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                                         const vector_t& y, const vector_t& u, double lambda,
-                                         const ModelConfig& cfg);
-
-inline double ic_score_fun(const std::string& criterion, const std::string& method,
-                           unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                           const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                           const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                           const vector_t& y, const vector_t& u, double lambda,
-                           const ModelConfig& cfg);
-
+// Risultato del passo delle varianze a (lambda, rho) fissati (report, Section 4)
+struct XuVarianceStep {
+    vector_t f;
+    vector_t g;
+    vector_t fitted;
+    vector_t r;                   // residui non corretti, r = y - Psi f
+    double rss_bar_p = 0.0;       // r_bar^(p)T r_bar^(p)
+    double rss_bar_a = 0.0;       // r_bar^(a)T D_a r_bar^(a)
+    double edf_p = 0.0;
+    double edf_a = 0.0;
+    double rdf_p = 0.0;           // n_p - edf_p
+    double rdf_a = 0.0;           // n_a - edf_a
+    double sigma_sq_p = 0.0;
+    double sigma_sq_a = 0.0;
+};
 
 /****************************************** MODELS IMPLEMENTATION ******************************************/
 
@@ -373,6 +432,7 @@ HeteroSRPDEResults run_hetero_srpde(double init_wA, unsigned int n_points, unsig
 
         SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
         Eigen::SparseLU<sparse_matrix_t> invA(A);
+        check_factorization(invA, "run_hetero_srpde", lambda);
 
         vector_t rhs = vector_t::Zero(2 * n_dofs, 1);
         rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
@@ -419,846 +479,6 @@ HeteroSRPDEResults run_hetero_srpde(double init_wA, unsigned int n_points, unsig
             loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history};
 }
 
-// Hetero (v2): W = 1/(n * |Omega|) * diag(1, w_A), denominatore comune n - tr(S)
-HeteroSRPDEResults run_hetero2_srpde(double init_wA, unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                                     double domain_area, const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                                     const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                                     const vector_t& y, const vector_t& u, double lambda,
-                                     unsigned int random_seed_p, unsigned int random_seed_A, unsigned int random_seed,
-                                     const double tol_ = 1e-6, const unsigned int max_iter_ = 50, bool verbose = false) {
-
-    double w_A = init_wA;
-    sparse_matrix_t W = build_block_W(n_points, n_areal, domain_area, 1.0, w_A);
-    double sigma_sq_p = 0.0, sigma_sq_A = 0.0, edf_glob = 0.0;
-    vector_t f, g, fitted;
-
-    double Jold = std::numeric_limits<double>::max(), Jnew = 0.0;
-    unsigned int n_iter_ = 0;
-    std::vector<double> obj_history, loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history;
-
-    while (n_iter_ < max_iter_ && std::abs(Jnew - Jold) > tol_) {
-        SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
-        Eigen::SparseLU<sparse_matrix_t> invA(A);
-
-        vector_t rhs = vector_t::Zero(2 * n_dofs, 1);
-        rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
-        rhs.bottomRows(n_dofs) = u;
-
-        vector_t x = invA.solve(rhs);
-        f = x.topRows(n_dofs);
-        g = x.bottomRows(n_dofs);
-        fitted = Psi * f;
-
-        edf_glob = edf(D_matrix, W, Psi, n_dofs, invA, EdfTarget::Global, n_points + n_areal, 100, random_seed);
-
-        vector_t res = y - fitted;
-        double Q_p = res.head(n_points).squaredNorm();
-        double Q_a = (res.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
-
-        double data_loss_p = Q_p;
-        double data_loss_A = w_A * Q_a;
-        double data_loss = (data_loss_p + data_loss_A) / ((n_points + n_areal) * domain_area);
-
-        sigma_sq_p = Q_p / ((n_points + n_areal) - edf_glob);
-        sigma_sq_A = Q_a / ((n_points + n_areal) - edf_glob);
-        w_A = sigma_sq_p / sigma_sq_A;
-        W = build_block_W(n_points, n_areal, domain_area, 1.0, w_A);
-
-        Jold = Jnew;
-        Jnew = data_loss + ftPf(lambda, g, R0);
-        n_iter_++;
-
-        obj_history.push_back(Jnew);
-        loss_p_history.push_back(data_loss_p / (n_points * domain_area));
-        loss_A_history.push_back(data_loss_A / (n_areal * domain_area));
-        loss_global_history.push_back(data_loss);
-        sigma_sq_p_history.push_back(sigma_sq_p);
-        sigma_sq_A_history.push_back(sigma_sq_A);
-    }
-
-    return {f, g, fitted, sigma_sq_p, sigma_sq_A, edf_glob, n_iter_, obj_history,
-            loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history};
-}
-
-// Hetero (v3): W = 1/(n * |Omega|) * diag(1, w_A), sistema 2x2 su expected RSS
-HeteroSRPDEResults run_hetero3_srpde(double init_wA, unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                                     double domain_area, const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                                     const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                                     const vector_t& y, const vector_t& u, double lambda,
-                                     unsigned int random_seed_p, unsigned int random_seed_A, unsigned int random_seed,
-                                     const double tol_ = 1e-6, const unsigned int max_iter_ = 50, bool verbose = false) {
-
-    double w_A = init_wA;
-    sparse_matrix_t W = build_block_W(n_points, n_areal, domain_area, 1.0, w_A);
-    double sigma_sq_p = 0.0, sigma_sq_A = 0.0, edfs_total = 0.0;
-    vector_t f, g, fitted;
-
-    double Jold = std::numeric_limits<double>::max(), Jnew = 0.0;
-    unsigned int n_iter_ = 0;
-    std::vector<double> obj_history, loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history;
-
-    while (n_iter_ < max_iter_ && std::abs(Jnew - Jold) > tol_) {
-        SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
-        Eigen::SparseLU<sparse_matrix_t> invA(A);
-
-        vector_t rhs = vector_t::Zero(2 * n_dofs, 1);
-        rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
-        rhs.bottomRows(n_dofs) = u;
-
-        vector_t x = invA.solve(rhs);
-        f = x.topRows(n_dofs);
-        g = x.bottomRows(n_dofs);
-        fitted = Psi * f;
-
-        int r = 100;
-        matrix_t X_p = matrix_t::Zero(n_points + n_areal, r);
-        matrix_t X_a = matrix_t::Zero(n_points + n_areal, r);
-
-        std::mt19937 rng_p(random_seed_p);
-        std::mt19937 rng_A(random_seed_A);
-        rademacher_distribution rademacher;
-
-        for (unsigned int i = 0; i < n_points; ++i) {
-            for (int j = 0; j < r; ++j) X_p(i, j) = rademacher(rng_p);
-        }
-        for (unsigned int i = 0; i < n_areal; ++i) {
-            double d_a = D_matrix.coeff(n_points + i, n_points + i);
-            double inv_sqrt_d = 1.0 / std::sqrt(d_a);
-            for (int j = 0; j < r; ++j) X_a(n_points + i, j) = rademacher(rng_A) * inv_sqrt_d;
-        }
-
-        matrix_t Bs_p = matrix_t::Zero(2 * n_dofs, r);
-        Bs_p.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * X_p;
-        matrix_t V_p = Psi * invA.solve(Bs_p).topRows(n_dofs);
-
-        matrix_t Bs_a = matrix_t::Zero(2 * n_dofs, r);
-        Bs_a.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * X_a;
-        matrix_t V_a = Psi * invA.solve(Bs_a).topRows(n_dofs);
-
-        double tr_S_pp = 0.0, tr_S_pp_S_pp_T = 0.0, tr_S_ap_T_Da_S_ap = 0.0;
-        double tr_S_aa = 0.0, tr_S_pa_Da_inv_S_pa_T = 0.0, tr_S_aa_T_Da_S_aa_Da_inv = 0.0;
-
-        for (int j = 0; j < r; ++j) {
-            vector_t S_pp_Up = V_p.col(j).head(n_points);
-            vector_t S_ap_Up = V_p.col(j).tail(n_areal);
-            vector_t Up = X_p.col(j).head(n_points);
-
-            tr_S_pp += Up.dot(S_pp_Up);
-            tr_S_pp_S_pp_T += S_pp_Up.squaredNorm();
-            for (unsigned int i = 0; i < n_areal; ++i) {
-                tr_S_ap_T_Da_S_ap += S_ap_Up(i) * S_ap_Up(i) * D_matrix.coeff(n_points + i, n_points + i);
-            }
-
-            vector_t S_pa_Za = V_a.col(j).head(n_points);
-            vector_t S_aa_Za = V_a.col(j).tail(n_areal);
-            vector_t Za = X_a.col(j).tail(n_areal);
-
-            tr_S_pa_Da_inv_S_pa_T += S_pa_Za.squaredNorm();
-            for (unsigned int i = 0; i < n_areal; ++i) {
-                double d_a = D_matrix.coeff(n_points + i, n_points + i);
-                tr_S_aa_T_Da_S_aa_Da_inv += S_aa_Za(i) * S_aa_Za(i) * d_a;
-                tr_S_aa += Za(i) * S_aa_Za(i) * d_a;
-            }
-        }
-
-        tr_S_pp /= r; tr_S_pp_S_pp_T /= r; tr_S_ap_T_Da_S_ap /= r;
-        tr_S_aa /= r; tr_S_pa_Da_inv_S_pa_T /= r; tr_S_aa_T_Da_S_aa_Da_inv /= r;
-        edfs_total = tr_S_pp + tr_S_aa;
-
-        double c_pp = n_points - 2.0 * tr_S_pp + tr_S_pp_S_pp_T;
-        double c_pa = tr_S_pa_Da_inv_S_pa_T;
-        double c_ap = tr_S_ap_T_Da_S_ap;
-        double c_aa = n_areal - 2.0 * tr_S_aa + tr_S_aa_T_Da_S_aa_Da_inv;
-
-        vector_t res = y - fitted;
-        double Q_p = res.head(n_points).squaredNorm();
-        double Q_a = (res.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
-
-        double data_loss_p = Q_p;
-        double data_loss_A = w_A * Q_a;
-        double data_loss = (data_loss_p + data_loss_A) / ((n_points + n_areal) * domain_area);
-
-        double den = (c_pp * c_aa - c_pa * c_ap);
-        if (std::abs(den) < 1e-12) den = 1e-8;
-
-        sigma_sq_p = (c_aa * Q_p - c_pa * Q_a) / den;
-        sigma_sq_A = (c_pp * Q_a - c_ap * Q_p) / den;
-        w_A = sigma_sq_p / sigma_sq_A;
-        W = build_block_W(n_points, n_areal, domain_area, 1.0, w_A);
-
-        Jold = Jnew;
-        Jnew = data_loss + ftPf(lambda, g, R0);
-        n_iter_++;
-
-        obj_history.push_back(Jnew);
-        loss_p_history.push_back(data_loss_p / (n_points * domain_area));
-        loss_A_history.push_back(data_loss_A / (n_areal * domain_area));
-        loss_global_history.push_back(data_loss);
-        sigma_sq_p_history.push_back(sigma_sq_p);
-        sigma_sq_A_history.push_back(sigma_sq_A);
-    }
-
-    return {f, g, fitted, sigma_sq_p, sigma_sq_A, edfs_total, n_iter_, obj_history,
-            loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history};
-}
-
-// Hetero (v4): W = 1/(n * |Omega|) * diag(1/sigma2_p, 1/sigma2_A), edf_p = tr(S_pp), edf_A = tr(S_aa)
-HeteroSRPDEResults run_hetero4_srpde(double init_sigma_sq_p, double init_sigma_sq_A,
-                                     unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                                     double domain_area, const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                                     const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                                     const vector_t& y, const vector_t& u, double lambda,
-                                     unsigned int random_seed_p, unsigned int random_seed_A, unsigned int random_seed,
-                                     const double tol_ = 1e-6, const unsigned int max_iter_ = 50, bool verbose = false) {
-
-    double sigma_sq_p = init_sigma_sq_p;
-    double sigma_sq_A = init_sigma_sq_A;
-    double sigma_sq_p_new = sigma_sq_p, sigma_sq_A_new = sigma_sq_A;
-
-    vector_t f, g, fitted;
-    double edf_p = 0.0, edf_A = 0.0, edfs = 0.0;
-    double Jold = std::numeric_limits<double>::max(), Jnew = 0.0;
-    unsigned int n_iter_ = 0;
-
-    std::vector<double> obj_history, loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history;
-
-    while (n_iter_ < max_iter_ && std::abs(Jnew - Jold) > tol_) {
-        sparse_matrix_t W = build_block_W(n_points, n_areal, domain_area, 1.0 / sigma_sq_p, 1.0 / sigma_sq_A);
-
-        SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
-        Eigen::SparseLU<sparse_matrix_t> invA(A);
-
-        vector_t rhs = vector_t::Zero(2 * n_dofs, 1);
-        rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
-        rhs.bottomRows(n_dofs) = u;
-
-        vector_t x = invA.solve(rhs);
-        f = x.topRows(n_dofs);
-        g = x.bottomRows(n_dofs);
-        fitted = Psi * f;
-
-        edf_p = edf(D_matrix, W, Psi, n_dofs, invA, EdfTarget::Points, n_points, 100, random_seed_p);
-        edf_A = edf(D_matrix, W, Psi, n_dofs, invA, EdfTarget::Areal, n_points, 100, random_seed_A);
-
-        vector_t res = y - fitted;
-        double Q_p = res.head(n_points).squaredNorm();
-        double Q_a = (res.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
-
-        sigma_sq_p_new = Q_p / (n_points - edf_p);
-        sigma_sq_A_new = Q_a / (n_areal - edf_A);
-
-        double data_loss_p = Q_p / sigma_sq_p;
-        double data_loss_A = Q_a / sigma_sq_A;
-        double data_loss = (data_loss_p + data_loss_A) / ((n_points + n_areal) * domain_area);
-
-        Jold = Jnew;
-        Jnew = data_loss + ftPf(lambda, g, R0);
-        ++n_iter_;
-
-        obj_history.push_back(Jnew);
-        loss_p_history.push_back(data_loss_p / (n_points * domain_area));
-        loss_A_history.push_back(data_loss_A / (n_areal * domain_area));
-        loss_global_history.push_back(data_loss);
-        sigma_sq_p_history.push_back(sigma_sq_p_new);
-        sigma_sq_A_history.push_back(sigma_sq_A_new);
-
-        sigma_sq_p = sigma_sq_p_new;
-        sigma_sq_A = sigma_sq_A_new;
-    }
-
-    edfs = edf_p + edf_A;
-    return {f, g, fitted, sigma_sq_p, sigma_sq_A, edfs, n_iter_, obj_history,
-            loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history};
-}
-
-// Hetero (v5): W = 1/(n * |Omega|) * diag(1/sigma2_p, 1/sigma2_A), sistema 2x2 su expected RSS
-HeteroSRPDEResults run_hetero5_srpde(double init_sigma_sq_p, double init_sigma_sq_A,
-                                     unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                                     double domain_area, const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                                     const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                                     const vector_t& y, const vector_t& u, double lambda,
-                                     unsigned int random_seed_p, unsigned int random_seed_A, unsigned int random_seed,
-                                     const double tol_ = 1e-6, const unsigned int max_iter_ = 50, bool verbose = false) {
-
-    double sigma_sq_p = init_sigma_sq_p;
-    double sigma_sq_A = init_sigma_sq_A;
-    double sigma_sq_p_new = sigma_sq_p, sigma_sq_A_new = sigma_sq_A;
-
-    vector_t f, g, fitted;
-    double edfs = 0.0;
-    double Jold = std::numeric_limits<double>::max(), Jnew = 0.0;
-    unsigned int n_iter_ = 0;
-
-    std::vector<double> obj_history, loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history;
-
-    while (n_iter_ < max_iter_ && std::abs(Jnew - Jold) > tol_) {
-        sparse_matrix_t W = build_block_W(n_points, n_areal, domain_area, 1.0 / sigma_sq_p, 1.0 / sigma_sq_A);
-
-        SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
-        Eigen::SparseLU<sparse_matrix_t> invA(A);
-
-        vector_t rhs = vector_t::Zero(2 * n_dofs, 1);
-        rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
-        rhs.bottomRows(n_dofs) = u;
-
-        vector_t x = invA.solve(rhs);
-        f = x.topRows(n_dofs);
-        g = x.bottomRows(n_dofs);
-        fitted = Psi * f;
-
-        vector_t res = y - fitted;
-        double Q_p = res.head(n_points).squaredNorm();
-        double Q_a = (res.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
-
-        int r = 100;
-        matrix_t X_p = matrix_t::Zero(n_points + n_areal, r);
-        matrix_t X_a = matrix_t::Zero(n_points + n_areal, r);
-
-        std::mt19937 rng_p(random_seed_p);
-        std::mt19937 rng_A(random_seed_A);
-        rademacher_distribution rademacher;
-
-        for (unsigned int i = 0; i < n_points; ++i) {
-            for (int j = 0; j < r; ++j) X_p(i, j) = rademacher(rng_p);
-        }
-        for (unsigned int i = 0; i < n_areal; ++i) {
-            double d_a = D_matrix.coeff(n_points + i, n_points + i);
-            double inv_sqrt_d = 1.0 / std::sqrt(d_a);
-            for (int j = 0; j < r; ++j) X_a(n_points + i, j) = rademacher(rng_A) * inv_sqrt_d;
-        }
-
-        matrix_t Bs_p = matrix_t::Zero(2 * n_dofs, r);
-        Bs_p.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * X_p;
-        matrix_t V_p = Psi * invA.solve(Bs_p).topRows(n_dofs);
-
-        matrix_t Bs_a = matrix_t::Zero(2 * n_dofs, r);
-        Bs_a.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * X_a;
-        matrix_t V_a = Psi * invA.solve(Bs_a).topRows(n_dofs);
-
-        double tr_S_pp = 0.0, tr_S_pp_S_pp_T = 0.0, tr_S_ap_T_Da_S_ap = 0.0;
-        double tr_S_aa = 0.0, tr_S_pa_Da_inv_S_pa_T = 0.0, tr_S_aa_T_Da_S_aa_Da_inv = 0.0;
-
-        for (int j = 0; j < r; ++j) {
-            vector_t S_pp_Up = V_p.col(j).head(n_points);
-            vector_t S_ap_Up = V_p.col(j).tail(n_areal);
-            vector_t Up = X_p.col(j).head(n_points);
-
-            tr_S_pp += Up.dot(S_pp_Up);
-            tr_S_pp_S_pp_T += S_pp_Up.squaredNorm();
-            for (unsigned int i = 0; i < n_areal; ++i) {
-                tr_S_ap_T_Da_S_ap += S_ap_Up(i) * S_ap_Up(i) * D_matrix.coeff(n_points + i, n_points + i);
-            }
-
-            vector_t S_pa_Za = V_a.col(j).head(n_points);
-            vector_t S_aa_Za = V_a.col(j).tail(n_areal);
-            vector_t Za = X_a.col(j).tail(n_areal);
-
-            tr_S_pa_Da_inv_S_pa_T += S_pa_Za.squaredNorm();
-            for (unsigned int i = 0; i < n_areal; ++i) {
-                double d_a = D_matrix.coeff(n_points + i, n_points + i);
-                tr_S_aa_T_Da_S_aa_Da_inv += S_aa_Za(i) * S_aa_Za(i) * d_a;
-                tr_S_aa += Za(i) * S_aa_Za(i) * d_a;
-            }
-        }
-
-        tr_S_pp /= r; tr_S_pp_S_pp_T /= r; tr_S_ap_T_Da_S_ap /= r;
-        tr_S_aa /= r; tr_S_pa_Da_inv_S_pa_T /= r; tr_S_aa_T_Da_S_aa_Da_inv /= r;
-        edfs = tr_S_pp + tr_S_aa;
-
-        double c_pp = n_points - 2.0 * tr_S_pp + tr_S_pp_S_pp_T;
-        double c_pa = tr_S_pa_Da_inv_S_pa_T;
-        double c_ap = tr_S_ap_T_Da_S_ap;
-        double c_aa = n_areal - 2.0 * tr_S_aa + tr_S_aa_T_Da_S_aa_Da_inv;
-
-        double den = c_pp * c_aa - c_pa * c_ap;
-        if (std::abs(den) < 1e-12) den = 1e-8;
-
-        sigma_sq_p_new = (c_aa * Q_p - c_pa * Q_a) / den;
-        sigma_sq_A_new = (c_pp * Q_a - c_ap * Q_p) / den;
-
-        double data_loss_p = Q_p / sigma_sq_p;
-        double data_loss_A = Q_a / sigma_sq_A;
-        double data_loss = (data_loss_p + data_loss_A) / ((n_points + n_areal) * domain_area);
-
-        Jold = Jnew;
-        Jnew = data_loss + ftPf(lambda, g, R0);
-        ++n_iter_;
-
-        obj_history.push_back(Jnew);
-        loss_p_history.push_back(data_loss_p / (n_points * domain_area));
-        loss_A_history.push_back(data_loss_A / (n_areal * domain_area));
-        loss_global_history.push_back(data_loss);
-        sigma_sq_p_history.push_back(sigma_sq_p_new);
-        sigma_sq_A_history.push_back(sigma_sq_A_new);
-
-        sigma_sq_p = sigma_sq_p_new;
-        sigma_sq_A = sigma_sq_A_new;
-    }
-
-    return {f, g, fitted, sigma_sq_p, sigma_sq_A, edfs, n_iter_, obj_history,
-            loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history};
-}
-
-
-// Hetero (v6): come hetero3, ma edfs = tr(2 S_tilde - S_tilde^T S_tilde)
-HeteroSRPDEResults run_hetero6_srpde(double init_wA, unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                                     double domain_area, const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                                     const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                                     const vector_t& y, const vector_t& u, double lambda,
-                                     unsigned int random_seed_p, unsigned int random_seed_A, unsigned int random_seed,
-                                     const double tol_ = 1e-6, const unsigned int max_iter_ = 50, bool verbose = false) {
-
-    double w_A = init_wA;
-    sparse_matrix_t W = build_block_W(n_points, n_areal, domain_area, 1.0, w_A);
-    double sigma_sq_p = 0.0, sigma_sq_A = 0.0, edfs_total = 0.0;
-    vector_t f, g, fitted;
-
-    double Jold = std::numeric_limits<double>::max(), Jnew = 0.0;
-    unsigned int n_iter_ = 0;
-    std::vector<double> obj_history, loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history;
-
-    while (n_iter_ < max_iter_ && std::abs(Jnew - Jold) > tol_) {
-        SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
-        Eigen::SparseLU<sparse_matrix_t> invA(A);
-
-        vector_t rhs = vector_t::Zero(2 * n_dofs, 1);
-        rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
-        rhs.bottomRows(n_dofs) = u;
-
-        vector_t x = invA.solve(rhs);
-        f = x.topRows(n_dofs);
-        g = x.bottomRows(n_dofs);
-        fitted = Psi * f;
-
-        int r = 100;
-        matrix_t X_p = matrix_t::Zero(n_points + n_areal, r);
-        matrix_t X_a = matrix_t::Zero(n_points + n_areal, r);
-
-        std::mt19937 rng_p(random_seed_p);
-        std::mt19937 rng_A(random_seed_A);
-        rademacher_distribution rademacher;
-
-        for (unsigned int i = 0; i < n_points; ++i) {
-            for (int j = 0; j < r; ++j) X_p(i, j) = rademacher(rng_p);
-        }
-        for (unsigned int i = 0; i < n_areal; ++i) {
-            double d_a = D_matrix.coeff(n_points + i, n_points + i);
-            double inv_sqrt_d = 1.0 / std::sqrt(d_a);
-            for (int j = 0; j < r; ++j) X_a(n_points + i, j) = rademacher(rng_A) * inv_sqrt_d;
-        }
-
-        matrix_t Bs_p = matrix_t::Zero(2 * n_dofs, r);
-        Bs_p.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * X_p;
-        matrix_t V_p = Psi * invA.solve(Bs_p).topRows(n_dofs);
-
-        matrix_t Bs_a = matrix_t::Zero(2 * n_dofs, r);
-        Bs_a.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * X_a;
-        matrix_t V_a = Psi * invA.solve(Bs_a).topRows(n_dofs);
-
-        double tr_S_pp = 0.0, tr_S_pp_S_pp_T = 0.0, tr_S_ap_T_Da_S_ap = 0.0;
-        double tr_S_aa = 0.0, tr_S_pa_Da_inv_S_pa_T = 0.0, tr_S_aa_T_Da_S_aa_Da_inv = 0.0;
-
-        for (int j = 0; j < r; ++j) {
-            vector_t S_pp_Up = V_p.col(j).head(n_points);
-            vector_t S_ap_Up = V_p.col(j).tail(n_areal);
-            vector_t Up = X_p.col(j).head(n_points);
-
-            tr_S_pp += Up.dot(S_pp_Up);
-            tr_S_pp_S_pp_T += S_pp_Up.squaredNorm();
-            for (unsigned int i = 0; i < n_areal; ++i) {
-                tr_S_ap_T_Da_S_ap += S_ap_Up(i) * S_ap_Up(i) * D_matrix.coeff(n_points + i, n_points + i);
-            }
-
-            vector_t S_pa_Za = V_a.col(j).head(n_points);
-            vector_t S_aa_Za = V_a.col(j).tail(n_areal);
-            vector_t Za = X_a.col(j).tail(n_areal);
-
-            tr_S_pa_Da_inv_S_pa_T += S_pa_Za.squaredNorm();
-            for (unsigned int i = 0; i < n_areal; ++i) {
-                double d_a = D_matrix.coeff(n_points + i, n_points + i);
-                tr_S_aa_T_Da_S_aa_Da_inv += S_aa_Za(i) * S_aa_Za(i) * d_a;
-                tr_S_aa += Za(i) * S_aa_Za(i) * d_a;
-            }
-        }
-
-        tr_S_pp /= r; tr_S_pp_S_pp_T /= r; tr_S_ap_T_Da_S_ap /= r;
-        tr_S_aa /= r; tr_S_pa_Da_inv_S_pa_T /= r; tr_S_aa_T_Da_S_aa_Da_inv /= r;
-
-        double c_pp = n_points - 2.0 * tr_S_pp + tr_S_pp_S_pp_T;
-        double c_pa = tr_S_pa_Da_inv_S_pa_T;
-        double c_ap = tr_S_ap_T_Da_S_ap;
-        double c_aa = n_areal - 2.0 * tr_S_aa + tr_S_aa_T_Da_S_aa_Da_inv;
-
-        edfs_total = static_cast<double>(n_points + n_areal) - (c_pp + c_ap + c_pa + c_aa);
-
-        vector_t res = y - fitted;
-        double Q_p = res.head(n_points).squaredNorm();
-        double Q_a = (res.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
-
-        double data_loss_p = Q_p;
-        double data_loss_A = w_A * Q_a;
-        double data_loss = (data_loss_p + data_loss_A) / ((n_points + n_areal) * domain_area);
-
-        double den = (c_pp * c_aa - c_pa * c_ap);
-        if (std::abs(den) < 1e-12) den = 1e-8;
-
-        sigma_sq_p = (c_aa * Q_p - c_pa * Q_a) / den;
-        sigma_sq_A = (c_pp * Q_a - c_ap * Q_p) / den;
-        w_A = sigma_sq_p / sigma_sq_A;
-        W = build_block_W(n_points, n_areal, domain_area, 1.0, w_A);
-
-        Jold = Jnew;
-        Jnew = data_loss + ftPf(lambda, g, R0);
-        n_iter_++;
-
-        obj_history.push_back(Jnew);
-        loss_p_history.push_back(data_loss_p / (n_points * domain_area));
-        loss_A_history.push_back(data_loss_A / (n_areal * domain_area));
-        loss_global_history.push_back(data_loss);
-        sigma_sq_p_history.push_back(sigma_sq_p);
-        sigma_sq_A_history.push_back(sigma_sq_A);
-    }
-
-    return {f, g, fitted, sigma_sq_p, sigma_sq_A, edfs_total, n_iter_, obj_history,
-            loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history};
-}
-
-// Hetero (v7): come hetero5, ma edfs = tr(2 S_tilde - S_tilde^T S_tilde)
-HeteroSRPDEResults run_hetero7_srpde(double init_sigma_sq_p, double init_sigma_sq_A,
-                                     unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                                     double domain_area, const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                                     const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                                     const vector_t& y, const vector_t& u, double lambda,
-                                     unsigned int random_seed_p, unsigned int random_seed_A, unsigned int random_seed,
-                                     const double tol_ = 1e-6, const unsigned int max_iter_ = 50, bool verbose = false) {
-
-    double sigma_sq_p = init_sigma_sq_p;
-    double sigma_sq_A = init_sigma_sq_A;
-    double sigma_sq_p_new = sigma_sq_p, sigma_sq_A_new = sigma_sq_A;
-
-    vector_t f, g, fitted;
-    double edfs = 0.0;
-    double Jold = std::numeric_limits<double>::max(), Jnew = 0.0;
-    unsigned int n_iter_ = 0;
-
-    std::vector<double> obj_history, loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history;
-
-    while (n_iter_ < max_iter_ && std::abs(Jnew - Jold) > tol_) {
-        sparse_matrix_t W = build_block_W(n_points, n_areal, domain_area, 1.0 / sigma_sq_p, 1.0 / sigma_sq_A);
-
-        SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
-        Eigen::SparseLU<sparse_matrix_t> invA(A);
-
-        vector_t rhs = vector_t::Zero(2 * n_dofs, 1);
-        rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
-        rhs.bottomRows(n_dofs) = u;
-
-        vector_t x = invA.solve(rhs);
-        f = x.topRows(n_dofs);
-        g = x.bottomRows(n_dofs);
-        fitted = Psi * f;
-
-        vector_t res = y - fitted;
-        double Q_p = res.head(n_points).squaredNorm();
-        double Q_a = (res.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
-
-        int r = 100;
-        matrix_t X_p = matrix_t::Zero(n_points + n_areal, r);
-        matrix_t X_a = matrix_t::Zero(n_points + n_areal, r);
-
-        std::mt19937 rng_p(random_seed_p);
-        std::mt19937 rng_A(random_seed_A);
-        rademacher_distribution rademacher;
-
-        for (unsigned int i = 0; i < n_points; ++i) {
-            for (int j = 0; j < r; ++j) X_p(i, j) = rademacher(rng_p);
-        }
-        for (unsigned int i = 0; i < n_areal; ++i) {
-            double d_a = D_matrix.coeff(n_points + i, n_points + i);
-            double inv_sqrt_d = 1.0 / std::sqrt(d_a);
-            for (int j = 0; j < r; ++j) X_a(n_points + i, j) = rademacher(rng_A) * inv_sqrt_d;
-        }
-
-        matrix_t Bs_p = matrix_t::Zero(2 * n_dofs, r);
-        Bs_p.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * X_p;
-        matrix_t V_p = Psi * invA.solve(Bs_p).topRows(n_dofs);
-
-        matrix_t Bs_a = matrix_t::Zero(2 * n_dofs, r);
-        Bs_a.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * X_a;
-        matrix_t V_a = Psi * invA.solve(Bs_a).topRows(n_dofs);
-
-        double tr_S_pp = 0.0, tr_S_pp_S_pp_T = 0.0, tr_S_ap_T_Da_S_ap = 0.0;
-        double tr_S_aa = 0.0, tr_S_pa_Da_inv_S_pa_T = 0.0, tr_S_aa_T_Da_S_aa_Da_inv = 0.0;
-
-        for (int j = 0; j < r; ++j) {
-            vector_t S_pp_Up = V_p.col(j).head(n_points);
-            vector_t S_ap_Up = V_p.col(j).tail(n_areal);
-            vector_t Up = X_p.col(j).head(n_points);
-
-            tr_S_pp += Up.dot(S_pp_Up);
-            tr_S_pp_S_pp_T += S_pp_Up.squaredNorm();
-            for (unsigned int i = 0; i < n_areal; ++i) {
-                tr_S_ap_T_Da_S_ap += S_ap_Up(i) * S_ap_Up(i) * D_matrix.coeff(n_points + i, n_points + i);
-            }
-
-            vector_t S_pa_Za = V_a.col(j).head(n_points);
-            vector_t S_aa_Za = V_a.col(j).tail(n_areal);
-            vector_t Za = X_a.col(j).tail(n_areal);
-
-            tr_S_pa_Da_inv_S_pa_T += S_pa_Za.squaredNorm();
-            for (unsigned int i = 0; i < n_areal; ++i) {
-                double d_a = D_matrix.coeff(n_points + i, n_points + i);
-                tr_S_aa_T_Da_S_aa_Da_inv += S_aa_Za(i) * S_aa_Za(i) * d_a;
-                tr_S_aa += Za(i) * S_aa_Za(i) * d_a;
-            }
-        }
-
-        tr_S_pp /= r; tr_S_pp_S_pp_T /= r; tr_S_ap_T_Da_S_ap /= r;
-        tr_S_aa /= r; tr_S_pa_Da_inv_S_pa_T /= r; tr_S_aa_T_Da_S_aa_Da_inv /= r;
-
-        double c_pp = n_points - 2.0 * tr_S_pp + tr_S_pp_S_pp_T;
-        double c_pa = tr_S_pa_Da_inv_S_pa_T;
-        double c_ap = tr_S_ap_T_Da_S_ap;
-        double c_aa = n_areal - 2.0 * tr_S_aa + tr_S_aa_T_Da_S_aa_Da_inv;
-
-        edfs = static_cast<double>(n_points + n_areal) - (c_pp + c_ap + c_pa + c_aa);
-
-        double den = c_pp * c_aa - c_pa * c_ap;
-        if (std::abs(den) < 1e-12) den = 1e-8;
-
-        sigma_sq_p_new = (c_aa * Q_p - c_pa * Q_a) / den;
-        sigma_sq_A_new = (c_pp * Q_a - c_ap * Q_p) / den;
-
-        double data_loss_p = Q_p / sigma_sq_p;
-        double data_loss_A = Q_a / sigma_sq_A;
-        double data_loss = (data_loss_p + data_loss_A) / ((n_points + n_areal) * domain_area);
-
-        Jold = Jnew;
-        Jnew = data_loss + ftPf(lambda, g, R0);
-        ++n_iter_;
-
-        obj_history.push_back(Jnew);
-        loss_p_history.push_back(data_loss_p / (n_points * domain_area));
-        loss_A_history.push_back(data_loss_A / (n_areal * domain_area));
-        loss_global_history.push_back(data_loss);
-        sigma_sq_p_history.push_back(sigma_sq_p_new);
-        sigma_sq_A_history.push_back(sigma_sq_A_new);
-
-        sigma_sq_p = sigma_sq_p_new;
-        sigma_sq_A = sigma_sq_A_new;
-    }
-
-    return {f, g, fitted, sigma_sq_p, sigma_sq_A, edfs, n_iter_, obj_history,
-            loss_p_history, loss_A_history, loss_global_history, sigma_sq_p_history, sigma_sq_A_history};
-}
-
-
-// Hetero (v8): Iterative GCV estimation (Xu, Geophys. J. Int., 2009, Section 3)
-HeteroSRPDEResults run_hetero8_srpde(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                                     const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                                     const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                                     const vector_t& y, const vector_t& u,
-                                     const std::pair<double, double>& lasco_bounds, double lasco_step,
-                                     double fine_half_window, double fine_step,
-                                     const ModelConfig& cfg,
-                                     std::vector<double>& final_lambda_seq_out) {
-
-    // lasco_bounds: bounds for the coarse grid search of lambda
-    // lasco_step: step size for the coarse grid search of lambda
-    // fine_half_window: half window size for the fine grid search of lambda
-    // fine_step: step size for the fine grid search of lambda
-    // final_lambda_seq_out: output vector containing the final sequence of lambda values used in the optimization
-
-    const unsigned int n = n_points + n_areal;
-    std::vector<double> lasco_seq = build_log10_seq(lasco_bounds.first, lasco_bounds.second, lasco_step);
-
-    // STEP 0.1: Inizializzazione delle varianze tramite stima empirica 
-    double sigma_sq_p = 0.0;
-    double sigma_sq_A = 0.0;
-
-    if (cfg.init_with_residuals) {
-        // Varianza emprica dei residui. Per ottenere i residui, fittiamo i modelli 
-        // "only_point" e "only_area" separatamente, con lambda scelto tramite GCV
-        double best_gcv_p = std::numeric_limits<double>::max();
-        double lambda_p_init = lasco_seq.front();
-        for (double lam : lasco_seq) {
-            double score_p = ic_score_fun("gcv", "only_point", n_points, n_areal, n_dofs,
-                                          D_matrix, Psi, R1, R0, y, u, lam, cfg);
-            if (score_p < best_gcv_p) {
-                best_gcv_p = score_p;
-                lambda_p_init = lam;
-            }
-        }
-        auto res_p = dispatch_model("only_point", n_points, n_areal, n_dofs,
-                                    D_matrix, Psi, R1, R0, y, u, lambda_p_init, cfg);
-        sigma_sq_p = empirical_point_variance(y.head(n_points) - res_p.fitted);
-
-        double best_gcv_a = std::numeric_limits<double>::max();
-        double lambda_a_init = lasco_seq.front();
-        for (double lam : lasco_seq) {
-            double score_a = ic_score_fun("gcv", "only_area", n_points, n_areal, n_dofs,
-                                          D_matrix, Psi, R1, R0, y, u, lam, cfg);
-            if (score_a < best_gcv_a) {
-                best_gcv_a = score_a;
-                lambda_a_init = lam;
-            }
-        }
-        auto res_a = dispatch_model("only_area", n_points, n_areal, n_dofs,
-                                    D_matrix, Psi, R1, R0, y, u, lambda_a_init, cfg);
-        sigma_sq_A = empirical_areal_variance(y.tail(n_areal) - res_a.fitted, D_matrix, n_points);
-    } else {
-        // Varianza empirica della variabile risposta y 
-        sigma_sq_p = empirical_point_variance(y.head(n_points));
-        sigma_sq_A = empirical_areal_variance(y.tail(n_areal), D_matrix, n_points);
-    }
-
-    // inital rho guess
-    double rho = sigma_sq_p / sigma_sq_A;  
-
-    // STEP 0.2: inizializzazione del lambda tramite (weighted) GCV 
-    vector_t gcv_scores(lasco_seq.size());
-    for (size_t idx = 0; idx < lasco_seq.size(); ++idx) {
-        gcv_scores[idx] = compute_xu_weighted_gcv(n_points, n_areal, n_dofs, cfg.domain_area,
-                                                  D_matrix, Psi, R1, R0, y, u,
-                                                  lasco_seq[idx], rho, cfg.random_seed);
-    }
-    Eigen::Index min_idx = 0;
-    gcv_scores.minCoeff(&min_idx);
-    double lambda = lasco_seq[min_idx];
-    final_lambda_seq_out = lasco_seq;
-
-
-    vector_t f, g, fitted;
-    double edfs = 0.0;
-    unsigned int n_iter = 0;
-    bool converged = false;
-
-    std::vector<double> obj_history, loss_p_history, loss_A_history, loss_global_history;
-    std::vector<double> sigma_sq_p_history, sigma_sq_A_history, lambda_history;
-
-    // CICLO ITERATIVO: STEP 1, STEP 2 (su griglia fine centrata nella stima corrente del lambda)
-    while (n_iter < cfg.max_iter && !converged) {
-
-        std::cout << "  ---Iteration #" << n_iter + 1 << "..." << std::endl;
-
-        double sigma_sq_p_old = sigma_sq_p;
-        double sigma_sq_A_old = sigma_sq_A;
-        double rho_old = rho;
-        double lambda_old = lambda;
-
-
-        // ------STEP 1: Fitta il modello pesato, e stima varianze tramite formula (39)------
-
-        // Calcolo dei pesi 
-        sparse_matrix_t W = build_block_W(n_points, n_areal, cfg.domain_area, 1.0, rho);
-
-        // Fit del modello SRPDE pesato 
-        SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
-        Eigen::SparseLU<sparse_matrix_t> invA(A);
-        vector_t rhs = vector_t::Zero(2 * n_dofs);
-        rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
-        rhs.bottomRows(n_dofs) = u;
-        vector_t sol = invA.solve(rhs);
-        f = sol.topRows(n_dofs);
-        g = sol.bottomRows(n_dofs);
-        fitted = Psi * f;
-        
-        // Calcolo bias-corrected residulas 
-        vector_t r_lambda = y - fitted;   // residuals 
-        vector_t rhs_bias = vector_t::Zero(2 * n_dofs);
-        rhs_bias.bottomRows(n_dofs) = R1 * f;
-        vector_t lambda_C_f = invA.solve(rhs_bias).topRows(n_dofs);  // calcolo di lambda_C_f con trick computazionale (vedi GoodNotes)
-        vector_t r_bar = r_lambda - Psi * lambda_C_f;  // basis-corrected residuals 
-
-        // Aggiornamento delle varianze (e rho)
-        double num_p = r_bar.head(n_points).squaredNorm();
-        double num_a = (r_bar.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
-
-        double trace_corr_p = edf_xu_block(D_matrix, W, Psi, R1, n_dofs, invA,
-                                           EdfTarget::Points, n_points, 100, cfg.random_seed_p);
-        double trace_corr_a = edf_xu_block(D_matrix, W, Psi, R1, n_dofs, invA,
-                                           EdfTarget::Areal, n_points, 100, cfg.random_seed_A);
-
-        double den_p = static_cast<double>(n_points) - trace_corr_p;
-        double den_a = static_cast<double>(n_areal)  - trace_corr_a;
-
-        sigma_sq_p = num_p / den_p;
-        sigma_sq_A = num_a / den_a;
-        rho = sigma_sq_p / sigma_sq_A;
-
-
-        // ------STEP 2: aggiornamento del lambda------
-        
-        // Costruzione griglia fine centrata nel lambda corrente
-        double log10_center = std::log10(lambda);
-        double exp_min = std::max(lasco_bounds.first,  log10_center - fine_half_window);
-        double exp_max = std::min(lasco_bounds.second, log10_center + fine_half_window);
-        std::vector<double> fine_seq = build_log10_seq(exp_min, exp_max, fine_step);
-
-        // Calcolo weighted GCV (eq. 28a)
-        gcv_scores.resize(fine_seq.size());
-        for (size_t idx = 0; idx < fine_seq.size(); ++idx) {
-            gcv_scores[idx] = compute_xu_weighted_gcv(n_points, n_areal, n_dofs, cfg.domain_area,
-                                                      D_matrix, Psi, R1, R0, y, u,
-                                                      fine_seq[idx], rho, cfg.random_seed);
-        }
-        gcv_scores.minCoeff(&min_idx);
-        // update lambda
-        lambda = fine_seq[min_idx];
-        final_lambda_seq_out = fine_seq;
-
-        // Calcolo della funzione obiettivo
-        double RSS_p = r_lambda.head(n_points).squaredNorm();
-        double RSS_a = (r_lambda.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
-        double data_loss = (RSS_p + rho_old * RSS_a) / (static_cast<double>(n) * cfg.domain_area);
-        double J_curr = data_loss + ftPf(lambda_old, g, R0);
-
-        obj_history.push_back(J_curr);
-        loss_p_history.push_back(RSS_p / (static_cast<double>(n_points) * cfg.domain_area));
-        loss_A_history.push_back((rho_old * RSS_a) / (static_cast<double>(n_areal) * cfg.domain_area));
-        loss_global_history.push_back(data_loss);
-        sigma_sq_p_history.push_back(sigma_sq_p);
-        sigma_sq_A_history.push_back(sigma_sq_A);
-        lambda_history.push_back(lambda);
-
-        // Controllo convergenza
-        double diff_sigma_p = std::abs(sigma_sq_p - sigma_sq_p_old);
-        double diff_sigma_A = std::abs(sigma_sq_A - sigma_sq_A_old);
-        double diff_lambda  = std::abs(lambda - lambda_old);
-
-        n_iter++;
-
-        // criterio sia su sigma^2 che su lambda
-        // if (std::max(diff_sigma_p, diff_sigma_A) <= cfg.tol && diff_lambda <= cfg.tol) {
-        //     converged = true;
-        // }
-        // criterio solo su sigma^2
-        if (std::max(diff_sigma_p, diff_sigma_A) <= cfg.tol) {
-            converged = true;
-        }
-    
-    }
-
-    // At convergence: compute final results 
-    sparse_matrix_t W_final = build_block_W(n_points, n_areal, cfg.domain_area, 1.0, rho);
-    SparseBlockMatrix<double, 2, 2> A_final(-Psi.transpose() * D_matrix * W_final * Psi, lambda * R1.transpose(), R1, R0);
-    Eigen::SparseLU<sparse_matrix_t> invA_final(A_final);
-
-    vector_t rhs_final = vector_t::Zero(2 * n_dofs);
-    rhs_final.topRows(n_dofs) = -Psi.transpose() * D_matrix * W_final * y;
-    rhs_final.bottomRows(n_dofs) = u;
-
-    vector_t sol_final = invA_final.solve(rhs_final);
-    f = sol_final.topRows(n_dofs);
-    g = sol_final.bottomRows(n_dofs);
-    fitted = Psi * f;
-    edfs = edf(D_matrix, W_final, Psi, n_dofs, invA_final, EdfTarget::Global, n_points, 100, cfg.random_seed);
-
-    return {f, g, fitted, sigma_sq_p, sigma_sq_A, edfs, n_iter, obj_history,
-            loss_p_history, loss_A_history, loss_global_history,
-            sigma_sq_p_history, sigma_sq_A_history, lambda, gcv_scores, lambda_history};
-}
-
 // Naive: W = 1/(n * |Omega|) * I
 NaiveSRPDEResults run_naive_srpde(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
                                   double domain_area, const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
@@ -1270,6 +490,7 @@ NaiveSRPDEResults run_naive_srpde(unsigned int n_points, unsigned int n_areal, u
 
     SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
     Eigen::SparseLU<sparse_matrix_t> invA(A);
+    check_factorization(invA, "run_naive_srpde", lambda);
 
     vector_t rhs = vector_t::Zero(2 * n_dofs, 1);
     rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
@@ -1281,13 +502,14 @@ NaiveSRPDEResults run_naive_srpde(unsigned int n_points, unsigned int n_areal, u
     vector_t fitted = Psi * f;
 
     double edfs = edf(D_matrix, W, Psi, n_dofs, invA, EdfTarget::Global, n_points, 100, random_seed);
-    double sigma_sq = (fitted - y).squaredNorm() / (n_points + n_areal - edfs);
+    // Residui areali pesati con le aree (Var(y_j^(a)) = sigma^2 / |B_j|), come nel fit e in gcv_score
+    vector_t res = y - fitted;
+    double sigma_sq = (res.array().square() * D_matrix.diagonal().array()).sum() / (n_points + n_areal - edfs);
 
     return {f, g, fitted, sigma_sq, edfs};
 }
 
-
-/****************************************** UNIFIED DISPATCHER & I/O ******************************************/
+/********************************************* DISPATCHER & GCV *********************************************/
 
 inline HeteroSRPDEResults dispatch_model(const std::string& method,
                                          unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
@@ -1296,20 +518,9 @@ inline HeteroSRPDEResults dispatch_model(const std::string& method,
                                          const vector_t& y, const vector_t& u, double lambda,
                                          const ModelConfig& cfg) {
 
-    const bool needs_initialization =
-        method == "hetero"  ||
-        method == "hetero2" ||
-        method == "hetero3" ||
-        method == "hetero4" ||
-        method == "hetero5" ||
-        method == "hetero6" ||
-        method == "hetero7";
-
-    double init_sigma2p = 0.0;
-    double init_sigma2A = 0.0;
-    double init_wA = 0.0;
-
-    if (needs_initialization) {
+    if (method == "hetero") {
+        double init_sigma2p = 0.0;
+        double init_sigma2A = 0.0;
         if (cfg.init_with_residuals) {
             sparse_matrix_t D_p = D_matrix.topLeftCorner(n_points, n_points);
             sparse_matrix_t Psi_p = Psi.topRows(n_points);
@@ -1329,31 +540,9 @@ inline HeteroSRPDEResults dispatch_model(const std::string& method,
             init_sigma2p = empirical_point_variance(y.head(n_points));
             init_sigma2A = empirical_areal_variance(y.tail(n_areal), D_matrix, n_points);
         }
-
-        init_wA = init_sigma2p / init_sigma2A;
-    }
-
-    if (method == "hetero") {
+        double init_wA = init_sigma2p / init_sigma2A;
         return run_hetero_srpde(init_wA, n_points, n_areal, n_dofs, cfg.domain_area, D_matrix, Psi, R1, R0, y, u, lambda,
                                 cfg.random_seed_p, cfg.random_seed_A, cfg.random_seed, cfg.tol, cfg.max_iter, cfg.verbose);
-    } else if (method == "hetero2") {
-        return run_hetero2_srpde(init_wA, n_points, n_areal, n_dofs, cfg.domain_area, D_matrix, Psi, R1, R0, y, u, lambda,
-                                 cfg.random_seed_p, cfg.random_seed_A, cfg.random_seed, cfg.tol, cfg.max_iter, cfg.verbose);
-    } else if (method == "hetero3") {
-        return run_hetero3_srpde(init_wA, n_points, n_areal, n_dofs, cfg.domain_area, D_matrix, Psi, R1, R0, y, u, lambda,
-                                 cfg.random_seed_p, cfg.random_seed_A, cfg.random_seed, cfg.tol, cfg.max_iter, cfg.verbose);
-    } else if (method == "hetero4") {
-        return run_hetero4_srpde(init_sigma2p, init_sigma2A, n_points, n_areal, n_dofs, cfg.domain_area, D_matrix, Psi, R1, R0, y, u, lambda,
-                                 cfg.random_seed_p, cfg.random_seed_A, cfg.random_seed, cfg.tol, cfg.max_iter, cfg.verbose);
-    } else if (method == "hetero5") {
-        return run_hetero5_srpde(init_sigma2p, init_sigma2A, n_points, n_areal, n_dofs, cfg.domain_area, D_matrix, Psi, R1, R0, y, u, lambda,
-                                 cfg.random_seed_p, cfg.random_seed_A, cfg.random_seed, cfg.tol, cfg.max_iter, cfg.verbose);
-    } else if (method == "hetero6") {
-        return run_hetero6_srpde(init_wA, n_points, n_areal, n_dofs, cfg.domain_area, D_matrix, Psi, R1, R0, y, u, lambda,
-                                 cfg.random_seed_p, cfg.random_seed_A, cfg.random_seed, cfg.tol, cfg.max_iter, cfg.verbose);
-    } else if (method == "hetero7") {
-        return run_hetero7_srpde(init_sigma2p, init_sigma2A, n_points, n_areal, n_dofs, cfg.domain_area, D_matrix, Psi, R1, R0, y, u, lambda,
-                                 cfg.random_seed_p, cfg.random_seed_A, cfg.random_seed, cfg.tol, cfg.max_iter, cfg.verbose);
     } else if (method == "naive") {
         auto res = run_naive_srpde(n_points, n_areal, n_dofs, cfg.domain_area, D_matrix, Psi, R1, R0, y, u, lambda, cfg.random_seed, cfg.verbose);
         return {res.f, res.g, res.fitted, res.sigma_sq, res.sigma_sq, res.edfs, 1, {}, {}, {}, {}, {}, {}};
@@ -1373,63 +562,14 @@ inline HeteroSRPDEResults dispatch_model(const std::string& method,
     throw std::invalid_argument("Unknown method: " + method);
 }
 
-
-
-
-inline void save_fit_results(const std::string& dir_path, const std::string& suffix,
-                             const HeteroSRPDEResults& res, bool is_single_variance) {
-    std::string sfx = suffix.empty() ? "" : "_" + suffix;
-    write_csv(dir_path + "f" + sfx + ".csv", res.f);
-    write_csv(dir_path + "fn" + sfx + ".csv", res.fitted);
-
-    if (is_single_variance) {
-        save_scalar(dir_path + "sigma_sq" + sfx + ".csv", res.sigma_sq_p);
-    } else {
-        save_scalar(dir_path + "sigma_sq_p" + sfx + ".csv", res.sigma_sq_p);
-        save_scalar(dir_path + "sigma_sq_a" + sfx + ".csv", res.sigma_sq_A);
-        if (!res.obj_history.empty()) {
-            write_csv(dir_path + "obj_history" + sfx + ".csv", res.obj_history);
-            write_csv(dir_path + "loss_p_history" + sfx + ".csv", res.loss_p_history);
-            write_csv(dir_path + "loss_a_history" + sfx + ".csv", res.loss_A_history);
-            write_csv(dir_path + "loss_global_history" + sfx + ".csv", res.loss_global_history);
-            write_csv(dir_path + "sigma_sq_p_history" + sfx + ".csv", res.sigma_sq_p_history);
-            write_csv(dir_path + "sigma_sq_a_history" + sfx + ".csv", res.sigma_sq_A_history);
-        }
-    }
-}
-
-
-/****************************************** LAMBDA SELECTION CRITERIA ******************************************/
-
-inline double compute_ic_metric(const std::string& criterion, unsigned int n_obs, double rss, double edfs) {
-    double n = static_cast<double>(n_obs);
-    double dor = n - edfs;
-
-    if (criterion == "gcv") {
-        return (n / (dor * dor)) * rss;
-    } else if (criterion == "aicc") {
-        double den = n - edfs - 2.0;
-        return std::log(rss / n) + 1.0 + (2.0 * (edfs + 1.0)) / den;
-    } else if (criterion == "gfaic") {
-        return (rss / n) * std::exp(2.0 * edfs / n);
-    } else if (criterion == "rcv") {
-        double tr_n = edfs / n;
-        double num_factor = (1.0 + tr_n) * (1.0 + tr_n);
-        double den_factor = 1.0 - tr_n;
-        return (rss / n) * (num_factor / (den_factor * den_factor));
-    } else if (criterion == "fpe") {
-        return (rss / n) * ((n + edfs) / dor);
-    }
-    throw std::invalid_argument("Unknown IC criterion: " + criterion);
-}
-
-
-inline double ic_score_fun(const std::string& criterion, const std::string& method,
-                           unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                           const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                           const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                           const vector_t& y, const vector_t& u, double lambda,
-                           const ModelConfig& cfg) {
+// GCV standard dei modelli a lambda fissato (hetero, naive, only_point, only_area): GCV(lambda) = n RSS / (n - edf)^2,
+// con i residui areali pesati dalle aree (D) e, per hetero, da rho = sigma_p^2 / sigma_a^2
+inline double gcv_score(const std::string& method,
+                        unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                        const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                        const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                        const vector_t& y, const vector_t& u, double lambda,
+                        const ModelConfig& cfg) {
 
     auto res = dispatch_model(method, n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda, cfg);
 
@@ -1454,97 +594,306 @@ inline double ic_score_fun(const std::string& criterion, const std::string& meth
         rss = rss_p + rho * rss_a;
     }
 
-    return compute_ic_metric(criterion, n_active, rss, res.edfs);
+    double n_obs = static_cast<double>(n_active);
+    double dor = n_obs - res.edfs;
+    return (n_obs / (dor * dor)) * rss;
 }
 
+/******************************** ITERATIVE GCV DI XU (2009): run_hetero8_srpde ********************************/
 
-inline double k_fold_cv_score_fun(const std::string& method,
-                                  unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                                  const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                                  const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                                  const vector_t& y, const vector_t& u, double lambda,
-                                  const std::vector<int>& fold_ids, int K,
-                                  const ModelConfig& cfg) {
+// Varianze iniziali (report, Algorithm, step 0a): varianze empiriche dei dati oppure, con cfg.init_with_residuals,
+// dei residui dei fit only_point e only_area con lambda scelto dalla GCV standard sulla griglia lasca
+inline std::pair<double, double> xu_initial_variances(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                                                      const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                                                      const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                                                      const vector_t& y, const vector_t& u,
+                                                      const std::vector<double>& lasco_seq, const ModelConfig& cfg) {
 
-    unsigned int n_p_eff = (method == "only_area") ? 0 : n_points;
-    unsigned int n_a_eff = (method == "only_point") ? 0 : n_areal;
-    std::string fit_method = (method == "only_point" || method == "only_area") ? "naive" : method;
-
-    double total_cv_error = 0.0;
-
-    for (int k = 1; k <= K; ++k) {
-        std::vector<int> train_idxs_p, train_idxs_a, test_idxs_p, test_idxs_a;
-        for (unsigned int i = 0; i < n_p_eff; ++i) {
-            if (fold_ids[i] != k) train_idxs_p.push_back(i);
-            else test_idxs_p.push_back(i);
-        }
-        for (unsigned int i = 0; i < n_a_eff; ++i) {
-            unsigned int global_idx = n_points + i;
-            if (fold_ids[global_idx] != k) train_idxs_a.push_back(global_idx);
-            else test_idxs_a.push_back(global_idx);
-        }
-
-        unsigned int n_p_train = train_idxs_p.size();
-        unsigned int n_a_train = train_idxs_a.size();
-        unsigned int n_train = n_p_train + n_a_train;
-
-        vector_t y_train(n_train);
-        sparse_matrix_t D_train(n_train, n_train);
-        sparse_matrix_t Psi_train(n_train, Psi.cols());
-        std::vector<Eigen::Triplet<double>> D_triplets, Psi_triplets;
-
-        int row_idx = 0;
-        for (int idx : train_idxs_p) {
-            y_train(row_idx) = y(idx);
-            D_triplets.emplace_back(row_idx, row_idx, D_matrix.coeff(idx, idx));
-            for (sparse_matrix_t::InnerIterator it(Psi, idx); it; ++it) {
-                Psi_triplets.emplace_back(row_idx, it.col(), it.value());
-            }
-            row_idx++;
-        }
-        for (int idx : train_idxs_a) {
-            y_train(row_idx) = y(idx);
-            D_triplets.emplace_back(row_idx, row_idx, D_matrix.coeff(idx, idx));
-            for (sparse_matrix_t::InnerIterator it(Psi, idx); it; ++it) {
-                Psi_triplets.emplace_back(row_idx, it.col(), it.value());
-            }
-            row_idx++;
-        }
-
-        D_train.setFromTriplets(D_triplets.begin(), D_triplets.end());
-        Psi_train.setFromTriplets(Psi_triplets.begin(), Psi_triplets.end());
-
-        vector_t f_train = dispatch_model(fit_method, n_p_train, n_a_train, n_dofs,
-                                          D_train, Psi_train, R1, R0, y_train, u, lambda, cfg).f;
-
-        vector_t y_pred = Psi * f_train;
-        for (int idx : test_idxs_p) {
-            total_cv_error += std::pow(y(idx) - y_pred(idx), 2);
-        }
-        for (int idx : test_idxs_a) {
-            total_cv_error += std::pow(y(idx) - y_pred(idx), 2) * D_matrix.coeff(idx, idx);
-        }
+    if (!cfg.init_with_residuals) {
+        return {empirical_point_variance(y.head(n_points)),
+                empirical_areal_variance(y.tail(n_areal), D_matrix, n_points)};
     }
 
-    return total_cv_error / (n_p_eff + n_a_eff);
-}
-
-inline double evaluate_criterion(const std::string& criterion, const std::string& method,
-                                 unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                                 const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                                 const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                                 const vector_t& y, const vector_t& u, double lambda,
-                                 const std::vector<int>& fold_ids, int K,
-                                 const ModelConfig& cfg) {
-    if (criterion == "cv") {
-        return k_fold_cv_score_fun(method, n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda, fold_ids, K, cfg);
+    double best_gcv_p = std::numeric_limits<double>::max();
+    double lambda_p_init = lasco_seq.front();
+    for (double lam : lasco_seq) {
+        double score_p = gcv_score("only_point", n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lam, cfg);
+        if (score_p < best_gcv_p) {
+            best_gcv_p = score_p;
+            lambda_p_init = lam;
+        }
     }
-    return ic_score_fun(criterion, method, n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda, cfg);
+    auto res_p = dispatch_model("only_point", n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_p_init, cfg);
+
+    double best_gcv_a = std::numeric_limits<double>::max();
+    double lambda_a_init = lasco_seq.front();
+    for (double lam : lasco_seq) {
+        double score_a = gcv_score("only_area", n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lam, cfg);
+        if (score_a < best_gcv_a) {
+            best_gcv_a = score_a;
+            lambda_a_init = lam;
+        }
+    }
+    auto res_a = dispatch_model("only_area", n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_a_init, cfg);
+
+    return {empirical_point_variance(y.head(n_points) - res_p.fitted),
+            empirical_areal_variance(y.tail(n_areal) - res_a.fitted, D_matrix, n_points)};
 }
 
+// Passo delle varianze a (lambda, rho) fissati (report, Section 4; Xu 2009, eq. 39):
+// sigma_i^2 = r_bar^(i)T D_i r_bar^(i) / (n_i - edf_i(lambda)), con r_bar i residui corretti per il bias
+inline XuVarianceStep xu_variance_step(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                                       const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                                       const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                                       const vector_t& y, const vector_t& u,
+                                       double lambda, double rho, const ModelConfig& cfg) {
+    XuVarianceStep vs;
 
+    // Fit del modello SRPDE pesato, con pesi W/(n|D|) e W = diag(I, rho I)
+    sparse_matrix_t W = build_block_W(n_points, n_areal, cfg.domain_area, 1.0, rho);
+    SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
+    Eigen::SparseLU<sparse_matrix_t> invA(A);
+    check_factorization(invA, "xu_variance_step", lambda);
+    vector_t rhs = vector_t::Zero(2 * n_dofs);
+    rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
+    rhs.bottomRows(n_dofs) = u;
+    vector_t sol = invA.solve(rhs);
+    vs.f = sol.topRows(n_dofs);
+    vs.g = sol.bottomRows(n_dofs);
+    vs.fitted = Psi * vs.f;
+    vs.r = y - vs.fitted;
 
+    // Residui corretti per il bias (report, eq. biascorr): r_bar = r - lambda Psi C f. Il prodotto lambda C f si ottiene
+    // risolvendo il sistema di sella con termine noto (0, R1 f) (report, Remark "Computing products with lambda C"); vale per u = 0
+    vector_t rhs_bias = vector_t::Zero(2 * n_dofs);
+    rhs_bias.bottomRows(n_dofs) = R1 * vs.f;
+    vector_t lambda_C_f = invA.solve(rhs_bias).topRows(n_dofs);
+    vector_t r_bar = vs.r - Psi * lambda_C_f;
 
+    vs.rss_bar_p = r_bar.head(n_points).squaredNorm();
+    vs.rss_bar_a = (r_bar.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
 
+    // edf_i(lambda) con lo stimatore di Hutchinson (report, eq. edf) e gradi di liberta' residui n_i - edf_i
+    vs.edf_p = edf_xu_block(D_matrix, W, Psi, R1, n_dofs, invA, EdfTarget::Points, n_points, 100, cfg.random_seed_p);
+    vs.edf_a = edf_xu_block(D_matrix, W, Psi, R1, n_dofs, invA, EdfTarget::Areal, n_points, 100, cfg.random_seed_A);
+    vs.rdf_p = static_cast<double>(n_points) - vs.edf_p;
+    vs.rdf_a = static_cast<double>(n_areal)  - vs.edf_a;
+    check_rdf(vs.rdf_p, "n_p - edf_p", lambda, rho);
+    check_rdf(vs.rdf_a, "n_a - edf_a", lambda, rho);
+
+    vs.sigma_sq_p = vs.rss_bar_p / vs.rdf_p;
+    vs.sigma_sq_a = vs.rss_bar_a / vs.rdf_a;
+    return vs;
+}
+
+// Passo di smoothing a rho fissato (report, eq. gcv; Xu 2009, eq. 28a): lambda = argmin V(lambda | rho) sulla griglia.
+// Restituisce lambda e i punteggi GCV sulla griglia
+inline std::pair<double, vector_t> xu_select_lambda(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                                                    const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                                                    const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                                                    const vector_t& y, const vector_t& u,
+                                                    const std::vector<double>& lambda_seq, double rho, const ModelConfig& cfg) {
+    vector_t gcv_scores(lambda_seq.size());
+    for (size_t idx = 0; idx < lambda_seq.size(); ++idx) {
+        gcv_scores[idx] = compute_xu_weighted_gcv(n_points, n_areal, n_dofs, cfg.domain_area,
+                                                  D_matrix, Psi, R1, R0, y, u,
+                                                  lambda_seq[idx], rho, cfg.random_seed);
+    }
+    Eigen::Index min_idx = 0;
+    gcv_scores.minCoeff(&min_idx);
+    return {lambda_seq[min_idx], gcv_scores};
+}
+
+// Hetero (v8): iterative GCV (Xu, Geophys. J. Int., 2009, Section 3; report, Section 5.2)
+// lasco_bounds, lasco_step: griglia lasca di lambda (in log10) per l'inizializzazione
+// fine_half_window, fine_step: griglia fine centrata nel lambda corrente (in log10)
+// final_lambda_seq_out: ultima griglia di lambda usata, cioe' quella dei gcv_scores restituiti
+HeteroSRPDEResults run_hetero8_srpde(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                                     const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                                     const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                                     const vector_t& y, const vector_t& u,
+                                     const std::pair<double, double>& lasco_bounds, double lasco_step,
+                                     double fine_half_window, double fine_step,
+                                     const ModelConfig& cfg,
+                                     std::vector<double>& final_lambda_seq_out) {
+
+    check_zero_forcing(u, "run_hetero8_srpde");
+    const unsigned int n = n_points + n_areal;
+    const std::vector<double> lasco_seq = build_log10_seq(lasco_bounds.first, lasco_bounds.second, lasco_step);
+
+    // STEP 0.1: varianze iniziali e rho iniziale
+    double sigma_sq_p = 0.0;
+    double sigma_sq_A = 0.0;
+    std::tie(sigma_sq_p, sigma_sq_A) = xu_initial_variances(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lasco_seq, cfg);
+    double rho = sigma_sq_p / sigma_sq_A;
+
+    // STEP 0.2: lambda iniziale con la GCV pesata sulla griglia lasca
+    double lambda = 0.0;
+    vector_t gcv_scores;
+    std::tie(lambda, gcv_scores) = xu_select_lambda(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lasco_seq, rho, cfg);
+    final_lambda_seq_out = lasco_seq;
+
+    HeteroSRPDEResults res;
+    bool converged = false;
+
+    // CICLO ITERATIVO: STEP 1 (varianze a lambda fissato), STEP 2 (lambda a rho fissato, su griglia fine)
+    while (res.n_iter < cfg.max_iter && !converged) {
+
+        std::cout << "  ---Iteration #" << res.n_iter + 1 << "..." << std::endl;
+
+        const double sigma_sq_p_old = sigma_sq_p;
+        const double sigma_sq_A_old = sigma_sq_A;
+        const double rho_old = rho;
+        const double lambda_old = lambda;
+
+        // ------STEP 1: passo delle varianze a (lambda, rho) correnti------
+        const XuVarianceStep vs = xu_variance_step(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda, rho, cfg);
+        sigma_sq_p = vs.sigma_sq_p;
+        sigma_sq_A = vs.sigma_sq_a;
+        rho = sigma_sq_p / sigma_sq_A;
+
+        // ------STEP 2: lambda con la GCV pesata su griglia fine centrata nel lambda corrente------
+        final_lambda_seq_out = build_fine_seq(lambda, lasco_bounds, fine_half_window, fine_step);
+        std::tie(lambda, gcv_scores) = xu_select_lambda(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u,
+                                                        final_lambda_seq_out, rho, cfg);
+
+        // Storie per la diagnostica: funzione obiettivo e perdite a (lambda_old, rho_old), passo delle varianze
+        double RSS_p = vs.r.head(n_points).squaredNorm();
+        double RSS_a = (vs.r.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
+        double data_loss = (RSS_p + rho_old * RSS_a) / (static_cast<double>(n) * cfg.domain_area);
+        res.obj_history.push_back(data_loss + ftPf(lambda_old, vs.g, R0));
+        res.loss_p_history.push_back(RSS_p / (static_cast<double>(n_points) * cfg.domain_area));
+        res.loss_A_history.push_back((rho_old * RSS_a) / (static_cast<double>(n_areal) * cfg.domain_area));
+        res.loss_global_history.push_back(data_loss);
+        res.sigma_sq_p_history.push_back(sigma_sq_p);
+        res.sigma_sq_A_history.push_back(sigma_sq_A);
+        res.lambda_history.push_back(lambda);
+        res.rho_history.push_back(rho);
+        res.rss_bar_p_history.push_back(vs.rss_bar_p);
+        res.rss_bar_a_history.push_back(vs.rss_bar_a);
+        res.edf_p_history.push_back(vs.edf_p);
+        res.edf_a_history.push_back(vs.edf_a);
+        res.rdf_p_history.push_back(vs.rdf_p);
+        res.rdf_a_history.push_back(vs.rdf_a);
+
+        res.n_iter++;
+
+        // ------STEP 3: criterio di arresto, solo sulle varianze------
+        // variazione relativa, indipendente dalle unita' di misura (sigma_a^2 ha le unita' di y^2 x area)
+        const double rel_change_p = std::abs(sigma_sq_p - sigma_sq_p_old) / sigma_sq_p_old;
+        const double rel_change_a = std::abs(sigma_sq_A - sigma_sq_A_old) / sigma_sq_A_old;
+        converged = std::max(rel_change_p, rel_change_a) <= cfg.tol;
+    }
+
+    // Avvisi diagnostici: mancata convergenza e lambda sul bordo della griglia (dati di un supporto quasi interpolati se al bordo inferiore)
+    if (!converged) {
+        std::cout << "  WARNING run_hetero8_srpde: no convergence in " << cfg.max_iter << " iterations (relative tolerance "
+                  << cfg.tol << ")" << std::endl;
+    }
+    warn_lambda_at_edge(lambda, lasco_seq, "run_hetero8_srpde");
+
+    // Avviso se n_i - edf_i < 1 in qualche iterazione: la stima di sigma_i^2 poggia su meno di un grado di liberta' residuo
+    // (dati del supporto i quasi interpolati), anche quando il controllo n_i - edf_i <= 0 di xu_variance_step non scatta
+    unsigned int n_low_rdf = 0;
+    for (unsigned int k = 0; k < res.n_iter; ++k) {
+        if (res.rdf_p_history[k] < 1.0 || res.rdf_a_history[k] < 1.0) n_low_rdf++;
+    }
+    if (n_low_rdf > 0) {
+        std::cout << "  WARNING run_hetero8_srpde: n_i - edf_i < 1 in " << n_low_rdf << " of " << res.n_iter
+                  << " iterations (last: n_p - edf_p = " << res.rdf_p_history.back() << ", n_a - edf_a = "
+                  << res.rdf_a_history.back() << ")" << std::endl;
+    }
+
+    // Fit finale a (lambda, rho) finali
+    sparse_matrix_t W_final = build_block_W(n_points, n_areal, cfg.domain_area, 1.0, rho);
+    SparseBlockMatrix<double, 2, 2> A_final(-Psi.transpose() * D_matrix * W_final * Psi, lambda * R1.transpose(), R1, R0);
+    Eigen::SparseLU<sparse_matrix_t> invA_final(A_final);
+    check_factorization(invA_final, "run_hetero8_srpde (final fit)", lambda);
+
+    vector_t rhs_final = vector_t::Zero(2 * n_dofs);
+    rhs_final.topRows(n_dofs) = -Psi.transpose() * D_matrix * W_final * y;
+    rhs_final.bottomRows(n_dofs) = u;
+
+    vector_t sol_final = invA_final.solve(rhs_final);
+    res.f = sol_final.topRows(n_dofs);
+    res.g = sol_final.bottomRows(n_dofs);
+    res.fitted = Psi * res.f;
+    res.edfs = edf(D_matrix, W_final, Psi, n_dofs, invA_final, EdfTarget::Global, n_points, 100, cfg.random_seed);
+    res.sigma_sq_p = sigma_sq_p;
+    res.sigma_sq_A = sigma_sq_A;
+    res.lambda_opt = lambda;
+    res.gcv_scores = gcv_scores;
+    return res;
+}
+
+// Mappa Phi(rho) = sigma_p^2(rho) / sigma_a^2(rho), per lo studio del punto fisso di run_hetero8_srpde: per ogni rho,
+// lambda(rho) minimizza la GCV pesata (griglia lasca, poi griglia fine attorno al minimo lasco) e le varianze sono date dal
+// passo delle varianze a (lambda(rho), rho). L'iterazione si ferma dove Phi(rho) = rho.
+// Una riga per rho, colonne xu_rho_map_colnames; se n_i - edf_i <= 0 le colonne dopo lambda valgono NaN
+inline const std::vector<std::string> xu_rho_map_colnames = {
+    "rho", "lambda", "sigma_sq_p", "sigma_sq_a", "phi", "rss_bar_p", "rss_bar_a", "edf_p", "edf_a", "rdf_p", "rdf_a"};
+
+inline matrix_t xu_rho_map(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                           const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                           const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                           const vector_t& y, const vector_t& u, const std::vector<double>& rho_seq,
+                           const std::pair<double, double>& lasco_bounds, double lasco_step,
+                           double fine_half_window, double fine_step, const ModelConfig& cfg) {
+
+    check_zero_forcing(u, "xu_rho_map");
+    const std::vector<double> lasco_seq = build_log10_seq(lasco_bounds.first, lasco_bounds.second, lasco_step);
+    matrix_t out = matrix_t::Constant(rho_seq.size(), xu_rho_map_colnames.size(), std::numeric_limits<double>::quiet_NaN());
+
+    for (size_t k = 0; k < rho_seq.size(); ++k) {
+        const double rho = rho_seq[k];
+        double lambda = xu_select_lambda(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lasco_seq, rho, cfg).first;
+        const std::vector<double> fine_seq = build_fine_seq(lambda, lasco_bounds, fine_half_window, fine_step);
+        lambda = xu_select_lambda(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, fine_seq, rho, cfg).first;
+        out(k, 0) = rho;
+        out(k, 1) = lambda;
+        try {
+            const XuVarianceStep vs = xu_variance_step(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda, rho, cfg);
+            out.row(k).tail(9) << vs.sigma_sq_p, vs.sigma_sq_a, vs.sigma_sq_p / vs.sigma_sq_a,
+                                  vs.rss_bar_p, vs.rss_bar_a, vs.edf_p, vs.edf_a, vs.rdf_p, vs.rdf_a;
+        } catch (const std::runtime_error& e) {
+            std::cout << "  xu_rho_map: rho = " << rho << " skipped (" << e.what() << ")" << std::endl;
+        }
+    }
+    return out;
+}
+
+/***************************************************** I/O *****************************************************/
+
+inline void save_fit_results(const std::string& dir_path, const std::string& suffix,
+                             const HeteroSRPDEResults& res, bool is_single_variance) {
+    std::string sfx = suffix.empty() ? "" : "_" + suffix;
+    write_csv(dir_path + "f" + sfx + ".csv", res.f);
+    write_csv(dir_path + "fn" + sfx + ".csv", res.fitted);
+
+    if (is_single_variance) {
+        save_scalar(dir_path + "sigma_sq" + sfx + ".csv", res.sigma_sq_p);
+    } else {
+        save_scalar(dir_path + "sigma_sq_p" + sfx + ".csv", res.sigma_sq_p);
+        save_scalar(dir_path + "sigma_sq_a" + sfx + ".csv", res.sigma_sq_A);
+        if (!res.obj_history.empty()) {
+            write_csv(dir_path + "obj_history" + sfx + ".csv", res.obj_history);
+            write_csv(dir_path + "loss_p_history" + sfx + ".csv", res.loss_p_history);
+            write_csv(dir_path + "loss_a_history" + sfx + ".csv", res.loss_A_history);
+            write_csv(dir_path + "loss_global_history" + sfx + ".csv", res.loss_global_history);
+            write_csv(dir_path + "sigma_sq_p_history" + sfx + ".csv", res.sigma_sq_p_history);
+            write_csv(dir_path + "sigma_sq_a_history" + sfx + ".csv", res.sigma_sq_A_history);
+        }
+        // Diagnostica del passo delle varianze (solo run_hetero8_srpde)
+        if (!res.rho_history.empty()) {
+            write_csv(dir_path + "rho_history" + sfx + ".csv", res.rho_history);
+            write_csv(dir_path + "rss_bar_p_history" + sfx + ".csv", res.rss_bar_p_history);
+            write_csv(dir_path + "rss_bar_a_history" + sfx + ".csv", res.rss_bar_a_history);
+            write_csv(dir_path + "edf_p_history" + sfx + ".csv", res.edf_p_history);
+            write_csv(dir_path + "edf_a_history" + sfx + ".csv", res.edf_a_history);
+            write_csv(dir_path + "rdf_p_history" + sfx + ".csv", res.rdf_p_history);
+            write_csv(dir_path + "rdf_a_history" + sfx + ".csv", res.rdf_a_history);
+        }
+    }
+}
 
 #endif

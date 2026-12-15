@@ -22,16 +22,6 @@ struct MethodSpec {
     bool enabled;
 };
 
-struct CriterionSpec {
-    std::string name;
-    std::string seq_type;
-    bool enabled;
-    std::pair<double, double> lasco_bounds;
-    double lasco_step;
-    std::map<std::string, std::pair<double, double>> fine_bounds;
-    double fine_step;
-};
-
 int test_2();
 
 int main() {
@@ -43,14 +33,12 @@ int test_2() {
 
     // ==================== 1. PARAMETRI GENERALI SIMULAZIONE ====================
 
-    const std::string trial_number = "3";
+    const std::string trial_number = "7";
     const unsigned int L = 10;
     const double domain_area = static_cast<double>(L * L);
 
     const unsigned int sim_start = 1;
     const unsigned int n_sim = 50;
-
-    const unsigned int n_folds = 30;
 
     const std::string R_path = "../../OneDrive - Politecnico di Milano/Corsi/PhD/Codice/models/COSP/space-only/Test_2/trial_" + trial_number + "/";
 
@@ -64,7 +52,7 @@ int test_2() {
     cfg.random_seed = 37;
     cfg.random_seed_p = 17;
     cfg.random_seed_A = 23;
-    cfg.tol = 1e-4;
+    cfg.tol = 1e-4;              // hetero8: tolleranza relativa delta sulle varianze; hetero: tolleranza sulla funzione obiettivo
     cfg.max_iter = 50;
     cfg.verbose = false;
     cfg.init_with_residuals = init_with_residuals;
@@ -73,88 +61,43 @@ int test_2() {
     // ==================== 3. SELEZIONE MODELLI DA ESEGUIRE =====================
 
     const bool hetero_fit     = false;
-    const bool hetero2_fit    = false;
-    const bool hetero3_fit    = false;
-    const bool hetero4_fit    = false;
-    const bool hetero5_fit    = false;
-    const bool hetero6_fit    = false;
-    const bool hetero7_fit    = false;
     const bool hetero8_fit    = true;
     const bool naive_fit      = true;
     const bool only_point_fit = true;
     const bool only_area_fit  = true;
 
 
-    // ==================== 4. SELEZIONE CRITERI E GRIGLIE LAMBDA ================
+    // ==================== 4. GRIGLIE LAMBDA (GCV) =============================
 
-    const bool run_gcv   = true;  const std::string gcv_seq_type   = "fine"; // "lasco" o "fine"
-    const bool run_cv    = false;  const std::string cv_seq_type    = "fine";
-    const bool run_aicc  = false;  const std::string aicc_seq_type  = "fine";
-    const bool run_gfaic = false;  const std::string gfaic_seq_type = "fine";
-    const bool run_rcv   = false;  const std::string rcv_seq_type   = "fine";
-    const bool run_fpe   = false;  const std::string fpe_seq_type   = "fine";
+    const std::string gcv_seq_type = "fine"; // "lasco" o "fine"
 
-    const std::pair<double, double> lasco_bounds_default = {-8.0, 4.0};
+    // Minimo delle griglie di lambda: 1e-7. Piu' in basso i modelli tendono a interpolare i dati (es. sim 12 del trial 7)
+    const std::pair<double, double> lasco_bounds_default = {-7.0, 4.0};
     const double lasco_step_default = 0.50;
     const double fine_step_default  = 0.10;
     const double fine_half_window_xu = 1.0; // per hetero8
 
+    // Mappa Phi(rho) per hetero8 (diagnostica del punto fisso, scritta in hetero8/rho_map.csv): griglia
+    // rho = rho_hat * 10^e, con rho_hat stimato da hetero8 ed e da rho_map_bounds.first a .second a passo rho_map_step
+    const bool run_rho_map = false;
+    const std::pair<double, double> rho_map_bounds = {-2.0, 2.0};
+    const double rho_map_step = 0.25;
+
     std::map<std::string, std::pair<double, double>> fine_bounds_gcv = {
-        {"hetero",     {-8.0,  2.0}},
-        {"hetero2",    {-8.0,  2.0}},
-        {"hetero3",    {-8.0,  2.0}},
-        {"hetero4",    {-8.0,  2.0}},
-        {"hetero5",    {-8.0,  2.0}},
-        {"hetero6",    {-8.0,  2.0}},
-        {"hetero7",    {-8.0,  2.0}},
-        {"hetero8",    {-8.0,  2.0}},
-        {"naive",      {-8.0,  2.0}},
-        {"only_point", {-8.0,  2.0}},
-        {"only_area",  {-8.0,  2.0}}
+        {"hetero",     {-7.0,  2.0}},
+        {"naive",      {-7.0,  2.0}},
+        {"only_point", {-7.0,  2.0}},
+        {"only_area",  {-7.0,  2.0}}
     };
-
-    std::map<std::string, std::pair<double, double>> fine_bounds_cv = {
-        {"hetero",     {-8.0,  2.0}},
-        {"hetero2",    {-8.0,  2.0}},
-        {"hetero3",    {-8.0,  2.0}},
-        {"hetero4",    {-8.0,  2.0}},
-        {"hetero5",    {-8.0,  2.0}},
-        {"hetero6",    {-8.0,  2.0}},
-        {"hetero7",    {-8.0,  2.0}},
-        {"hetero8",    {-8.0,  2.0}},
-        {"naive",      {-8.0,  2.0}},
-        {"only_point", {-8.0,  2.0}},
-        {"only_area",  {-8.0,  2.0}}
-    };
-
-    std::map<std::string, std::pair<double, double>> fine_bounds_aicc  = fine_bounds_gcv;
-    std::map<std::string, std::pair<double, double>> fine_bounds_gfaic = fine_bounds_gcv;
-    std::map<std::string, std::pair<double, double>> fine_bounds_rcv   = fine_bounds_gcv;
-    std::map<std::string, std::pair<double, double>> fine_bounds_fpe   = fine_bounds_gcv;
 
     // ==================== POPOLAMENTO AUTOMATICO TABELLE =======================
 
     std::vector<MethodSpec> methods = {
         {"hetero",     hetero_fit},
-        {"hetero2",    hetero2_fit},
-        {"hetero3",    hetero3_fit},
-        {"hetero4",    hetero4_fit},
-        {"hetero5",    hetero5_fit},
-        {"hetero6",    hetero6_fit},
-        {"hetero7",    hetero7_fit},
         {"hetero8",    hetero8_fit},
         {"naive",      naive_fit},
         {"only_point", only_point_fit},
         {"only_area",  only_area_fit}
-    };
-
-    std::vector<CriterionSpec> criteria = {
-        {"gcv",   gcv_seq_type,   run_gcv,   lasco_bounds_default, lasco_step_default, fine_bounds_gcv,   fine_step_default},
-        {"cv",    cv_seq_type,    run_cv,    lasco_bounds_default, lasco_step_default, fine_bounds_cv,    fine_step_default},
-        {"aicc",  aicc_seq_type,  run_aicc,  lasco_bounds_default, lasco_step_default, fine_bounds_aicc,  fine_step_default},
-        {"gfaic", gfaic_seq_type, run_gfaic, lasco_bounds_default, lasco_step_default, fine_bounds_gfaic, fine_step_default},
-        {"rcv",   rcv_seq_type,   run_rcv,   lasco_bounds_default, lasco_step_default, fine_bounds_rcv,   fine_step_default},
-        {"fpe",   fpe_seq_type,   run_fpe,   lasco_bounds_default, lasco_step_default, fine_bounds_fpe,   fine_step_default}
     };
 
 
@@ -203,11 +146,6 @@ int test_2() {
         vector_t y(n);
         y << y_point, y_areal;
 
-        std::vector<int> fold_ids(n);
-        std::ifstream file_folds(sim_dir + "fold_ids.csv");
-        for (unsigned int idx = 0; idx < n; ++idx) file_folds >> fold_ids[idx];
-        file_folds.close();
-
         sparse_matrix_t Psi_point = internals::point_basis_eval(Vh, l_point.geometry<0>());
         auto [Psi_areal, D_areal] = internals::areal_basis_eval(Vh, l_areal.geometry<0>());
 
@@ -239,6 +177,7 @@ int test_2() {
             if (!m.enabled) continue;
             std::cout << "Running " << m.name << " selection..." << std::endl;
             std::string out_dir = sim_dir + m.name + "/";
+            ensure_dir(out_dir);
 
             if (m.name == "hetero8") {
 
@@ -261,44 +200,49 @@ int test_2() {
 
                 save_fit_results(out_dir, "gcv", res_xu, false);
 
-            } else {
-                for(const auto& crit : criteria) {
-
-                    if (!crit.enabled) continue;
-                    std::cout << "  --- Criterion: " << crit.name << " (" << crit.seq_type << ")..." << std::endl;
-                    
-                    auto t_start = std::chrono::high_resolution_clock::now();
-
-                    std::vector<double> lambda_seq;
-                    if (crit.seq_type == "lasco" || crit.fine_bounds.find(m.name) == crit.fine_bounds.end()) {
-                        lambda_seq = build_log10_seq(crit.lasco_bounds.first, crit.lasco_bounds.second, crit.lasco_step);
-                    } else {
-                        auto bounds = crit.fine_bounds.at(m.name);
-                        lambda_seq = build_log10_seq(bounds.first, bounds.second, crit.fine_step);
-                    }
-
-                    vector_t scores(lambda_seq.size());
-                    for (size_t i = 0; i < lambda_seq.size(); ++i) {
-                        scores[i] = evaluate_criterion(crit.name, m.name, n_points, n_areal, n_dofs,
-                                                    D_matrix, Psi, R1, R0, y, u, lambda_seq[i],
-                                                    fold_ids, n_folds, cfg);
-                    }
-
-                    Eigen::Index min_idx;
-                    scores.minCoeff(&min_idx);
-                    double best_lambda = lambda_seq[min_idx];
-
-                    auto t_end = std::chrono::high_resolution_clock::now();
-                    elapsed_s = std::chrono::duration<double>(t_end - t_start).count(); 
-  
-
-                    std::string tag = crit.name + "_" + crit.seq_type;
-                    write_csv(out_dir + "lambdas_seq_" + tag + ".csv", lambda_seq);
-                    write_csv(out_dir + crit.name + "_scores_" + crit.seq_type + ".csv", scores);
-                    save_scalar(out_dir + "lambda_opt_" + tag + ".csv", best_lambda);
-                    save_scalar(out_dir + "time_selection_" + tag + ".csv", elapsed_s);
+                if (run_rho_map) {
+                    std::cout << "  --- Mappa Phi(rho)..." << std::endl;
+                    const double rho_hat = res_xu.sigma_sq_p / res_xu.sigma_sq_A;
+                    std::vector<double> rho_seq = build_log10_seq(rho_map_bounds.first, rho_map_bounds.second, rho_map_step);
+                    for (double& r : rho_seq) r *= rho_hat;
+                    matrix_t rho_map = xu_rho_map(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, rho_seq,
+                                                  lasco_bounds_default, lasco_step_default,
+                                                  fine_half_window_xu, fine_step_default, cfg);
+                    write_csv(out_dir + "rho_map.csv", rho_map, xu_rho_map_colnames);
                 }
 
+            } else {
+                std::cout << "  --- Criterion: gcv (" << gcv_seq_type << ")..." << std::endl;
+
+                auto t_start = std::chrono::high_resolution_clock::now();
+
+                std::vector<double> lambda_seq;
+                if (gcv_seq_type == "lasco" || fine_bounds_gcv.find(m.name) == fine_bounds_gcv.end()) {
+                    lambda_seq = build_log10_seq(lasco_bounds_default.first, lasco_bounds_default.second, lasco_step_default);
+                } else {
+                    auto bounds = fine_bounds_gcv.at(m.name);
+                    lambda_seq = build_log10_seq(bounds.first, bounds.second, fine_step_default);
+                }
+
+                vector_t scores(lambda_seq.size());
+                for (size_t i = 0; i < lambda_seq.size(); ++i) {
+                    scores[i] = gcv_score(m.name, n_points, n_areal, n_dofs,
+                                          D_matrix, Psi, R1, R0, y, u, lambda_seq[i], cfg);
+                }
+
+                Eigen::Index min_idx;
+                scores.minCoeff(&min_idx);
+                double best_lambda = lambda_seq[min_idx];
+                warn_lambda_at_edge(best_lambda, lambda_seq, m.name);
+
+                auto t_end = std::chrono::high_resolution_clock::now();
+                elapsed_s = std::chrono::duration<double>(t_end - t_start).count();
+
+                std::string tag = "gcv_" + gcv_seq_type;
+                write_csv(out_dir + "lambdas_seq_" + tag + ".csv", lambda_seq);
+                write_csv(out_dir + "gcv_scores_" + gcv_seq_type + ".csv", scores);
+                save_scalar(out_dir + "lambda_opt_" + tag + ".csv", best_lambda);
+                save_scalar(out_dir + "time_selection_" + tag + ".csv", elapsed_s);
             }
 
                       
