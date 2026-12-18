@@ -708,6 +708,9 @@ inline std::pair<double, vector_t> xu_select_lambda(unsigned int n_points, unsig
 // lasco_bounds, lasco_step: griglia lasca di lambda (in log10) per l'inizializzazione
 // fine_half_window, fine_step: griglia fine centrata nel lambda corrente (in log10)
 // final_lambda_seq_out: ultima griglia di lambda usata, cioe' quella dei gcv_scores restituiti
+// fixed_seq: se non vuota, griglia fissa di lambda usata in tutte le ricerche (inizializzazione e ogni iterazione)
+//            al posto della griglia lasca e di quella fine mobile; i gcv_scores restituiti sono allora la GCV
+//            a convergenza su tutta fixed_seq. La griglia lasca serve ancora per le varianze iniziali
 HeteroSRPDEResults run_hetero8_srpde(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
                                      const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
                                      const sparse_matrix_t& R1, const sparse_matrix_t& R0,
@@ -715,11 +718,14 @@ HeteroSRPDEResults run_hetero8_srpde(unsigned int n_points, unsigned int n_areal
                                      const std::pair<double, double>& lasco_bounds, double lasco_step,
                                      double fine_half_window, double fine_step,
                                      const ModelConfig& cfg,
-                                     std::vector<double>& final_lambda_seq_out) {
+                                     std::vector<double>& final_lambda_seq_out,
+                                     const std::vector<double>& fixed_seq = {}) {
 
     check_zero_forcing(u, "run_hetero8_srpde");
     const unsigned int n = n_points + n_areal;
     const std::vector<double> lasco_seq = build_log10_seq(lasco_bounds.first, lasco_bounds.second, lasco_step);
+    const bool use_fixed_seq = !fixed_seq.empty();
+    const std::vector<double>& init_seq = use_fixed_seq ? fixed_seq : lasco_seq;  // griglia della prima ricerca di lambda
 
     // STEP 0.1: varianze iniziali e rho iniziale
     double sigma_sq_p = 0.0;
@@ -727,16 +733,16 @@ HeteroSRPDEResults run_hetero8_srpde(unsigned int n_points, unsigned int n_areal
     std::tie(sigma_sq_p, sigma_sq_A) = xu_initial_variances(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lasco_seq, cfg);
     double rho = sigma_sq_p / sigma_sq_A;
 
-    // STEP 0.2: lambda iniziale con la GCV pesata sulla griglia lasca
+    // STEP 0.2: lambda iniziale con la GCV pesata sulla griglia lasca (o su fixed_seq)
     double lambda = 0.0;
     vector_t gcv_scores;
-    std::tie(lambda, gcv_scores) = xu_select_lambda(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lasco_seq, rho, cfg);
-    final_lambda_seq_out = lasco_seq;
+    std::tie(lambda, gcv_scores) = xu_select_lambda(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, init_seq, rho, cfg);
+    final_lambda_seq_out = init_seq;
 
     HeteroSRPDEResults res;
     bool converged = false;
 
-    // CICLO ITERATIVO: STEP 1 (varianze a lambda fissato), STEP 2 (lambda a rho fissato, su griglia fine)
+    // CICLO ITERATIVO: STEP 1 (varianze a lambda fissato), STEP 2 (lambda a rho fissato, su griglia fine o fissa)
     while (res.n_iter < cfg.max_iter && !converged) {
 
         std::cout << "  ---Iteration #" << res.n_iter + 1 << "..." << std::endl;
@@ -752,8 +758,8 @@ HeteroSRPDEResults run_hetero8_srpde(unsigned int n_points, unsigned int n_areal
         sigma_sq_A = vs.sigma_sq_a;
         rho = sigma_sq_p / sigma_sq_A;
 
-        // ------STEP 2: lambda con la GCV pesata su griglia fine centrata nel lambda corrente------
-        final_lambda_seq_out = build_fine_seq(lambda, lasco_bounds, fine_half_window, fine_step);
+        // ------STEP 2: lambda con la GCV pesata su fixed_seq o su griglia fine centrata nel lambda corrente------
+        final_lambda_seq_out = use_fixed_seq ? fixed_seq : build_fine_seq(lambda, lasco_bounds, fine_half_window, fine_step);
         std::tie(lambda, gcv_scores) = xu_select_lambda(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u,
                                                         final_lambda_seq_out, rho, cfg);
 
@@ -790,7 +796,7 @@ HeteroSRPDEResults run_hetero8_srpde(unsigned int n_points, unsigned int n_areal
         std::cout << "  WARNING run_hetero8_srpde: no convergence in " << cfg.max_iter << " iterations (relative tolerance "
                   << cfg.tol << ")" << std::endl;
     }
-    warn_lambda_at_edge(lambda, lasco_seq, "run_hetero8_srpde");
+    warn_lambda_at_edge(lambda, init_seq, "run_hetero8_srpde");
 
     // Avviso se n_i - edf_i < 1 in qualche iterazione: la stima di sigma_i^2 poggia su meno di un grado di liberta' residuo
     // (dati del supporto i quasi interpolati), anche quando il controllo n_i - edf_i <= 0 di xu_variance_step non scatta

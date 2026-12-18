@@ -32,7 +32,7 @@ int test_2() {
 
     // ==================== 1. PARAMETRI GENERALI SIMULAZIONE ====================
 
-    const std::string trial_number = "7";
+    const std::string trial_number = "11";
     const unsigned int L = 10;   // lato del dominio [0, L]^2: fissa domain_area, non la mesh
     const double domain_area = static_cast<double>(L * L);
 
@@ -85,7 +85,7 @@ int test_2() {
 
     // ==================== SETUP MESH E FISICA ==================================
 
-    // mesh del trial 7: 26 nodi per lato su [0, L]^2, allineata alle celle areali (come mesh_name in Test_2.R)
+    // mesh dal trial 7 in poi: 26 nodi per lato su [0, L]^2, allineata alle celle areali (come mesh_name in Test_2.R)
     const std::string mesh_dir = "my_data/mesh/square_L10_26x26/";
     Eigen::Matrix<double, Dynamic, Dynamic> points = read_csv<double>(mesh_dir + "points.csv").as_matrix();
     Eigen::Matrix<int, Dynamic, Dynamic> elements = read_csv<int>(mesh_dir + "elements.csv").as_matrix();

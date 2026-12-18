@@ -33,7 +33,7 @@ int test_2() {
 
     // ==================== 1. PARAMETRI GENERALI SIMULAZIONE ====================
 
-    const std::string trial_number = "7";
+    const std::string trial_number = "11";
     const unsigned int L = 10;   // lato del dominio [0, L]^2: fissa domain_area, non la mesh
     const double domain_area = static_cast<double>(L * L);
 
@@ -71,11 +71,17 @@ int test_2() {
 
     const std::string gcv_seq_type = "fine"; // "lasco" o "fine"
 
-    // Minimo delle griglie di lambda: 1e-7. Piu' in basso i modelli tendono a interpolare i dati (es. sim 12 del trial 7)
-    const std::pair<double, double> lasco_bounds_default = {-7.0, 4.0};
+    // Griglie di lambda (esponenti in base 10), scelte per il trial 11. lasco_bounds_default: griglia iniziale di hetero8
+    // e, con gcv_seq_type = "lasco", dei modelli base; fine_bounds_gcv: griglie fini dei modelli (hetero8 la usa solo con
+    // gcv_fixed_grid). Se il lambda scelto e' su un estremo della griglia il programma lo segnala; troppo in basso i modelli
+    // tendono a interpolare i dati.
+    const std::pair<double, double> lasco_bounds_default = {-8.0, 2.0};
     const double lasco_step_default = 0.50;
     const double fine_step_default  = 0.10;
-    const double fine_half_window_xu = 1.0; // per hetero8
+    const double fine_half_window_xu = 2.0; // hetero8: semiampiezza (in decadi) della finestra fine mobile
+    // hetero8: true = a ogni iterazione lambda si cerca su una griglia fissa, la stessa dei modelli base (fine_bounds_gcv,
+    // o la griglia lasca con gcv_seq_type = "lasco"); false = griglia fine mobile, centrata nel lambda corrente
+    const bool gcv_fixed_grid = false;
 
     // Mappa Phi(rho) per hetero8 (diagnostica del punto fisso, scritta in hetero8/rho_map.csv): griglia
     // rho = rho_hat * 10^e, con rho_hat stimato da hetero8 ed e da rho_map_bounds.first a .second a passo rho_map_step
@@ -84,10 +90,11 @@ int test_2() {
     const double rho_map_step = 0.25;
 
     std::map<std::string, std::pair<double, double>> fine_bounds_gcv = {
-        {"hetero",     {-7.0,  2.0}},
-        {"naive",      {-7.0,  2.0}},
-        {"only_point", {-7.0,  2.0}},
-        {"only_area",  {-7.0,  2.0}}
+        {"hetero",     {-8.0,  -1.0}},
+        {"hetero8",    {-8.0,  -1.0}},
+        {"naive",      {-8.0,  -1.0}},
+        {"only_point", {-8.0,  -1.0}},
+        {"only_area",  {-8.0,  -1.0}}
     };
 
     // ==================== POPOLAMENTO AUTOMATICO TABELLE =======================
@@ -103,7 +110,7 @@ int test_2() {
 
     // ==================== SETUP MESH E FISICA ==================================
 
-    // mesh del trial 7: 26 nodi per lato su [0, L]^2, allineata alle celle areali (come mesh_name in Test_2.R)
+    // mesh dal trial 7 in poi: 26 nodi per lato su [0, L]^2, allineata alle celle areali (come mesh_name in Test_2.R)
     const std::string mesh_dir = "my_data/mesh/square_L10_26x26/";
     Eigen::Matrix<double, Dynamic, Dynamic> points = read_csv<double>(mesh_dir + "points.csv").as_matrix();
     Eigen::Matrix<int, Dynamic, Dynamic> elements = read_csv<int>(mesh_dir + "elements.csv").as_matrix();
@@ -180,6 +187,15 @@ int test_2() {
             std::string out_dir = sim_dir + m.name + "/";
             ensure_dir(out_dir);
 
+            // griglia di lambda del modello (per hetero8 serve solo con gcv_fixed_grid)
+            std::vector<double> lambda_seq;
+            if (gcv_seq_type == "lasco" || fine_bounds_gcv.find(m.name) == fine_bounds_gcv.end()) {
+                lambda_seq = build_log10_seq(lasco_bounds_default.first, lasco_bounds_default.second, lasco_step_default);
+            } else {
+                auto bounds = fine_bounds_gcv.at(m.name);
+                lambda_seq = build_log10_seq(bounds.first, bounds.second, fine_step_default);
+            }
+
             if (m.name == "hetero8") {
 
                 auto t_start = std::chrono::high_resolution_clock::now();
@@ -187,7 +203,8 @@ int test_2() {
                 auto res_xu = run_hetero8_srpde(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u,
                                                 lasco_bounds_default, lasco_step_default,
                                                 fine_half_window_xu, fine_step_default,
-                                                cfg, final_lambda_seq);
+                                                cfg, final_lambda_seq,
+                                                gcv_fixed_grid ? lambda_seq : std::vector<double>{});
 
                 auto t_end = std::chrono::high_resolution_clock::now();
                 elapsed_s = std::chrono::duration<double>(t_end - t_start).count();                                
@@ -216,14 +233,6 @@ int test_2() {
                 std::cout << "  --- Criterion: gcv (" << gcv_seq_type << ")..." << std::endl;
 
                 auto t_start = std::chrono::high_resolution_clock::now();
-
-                std::vector<double> lambda_seq;
-                if (gcv_seq_type == "lasco" || fine_bounds_gcv.find(m.name) == fine_bounds_gcv.end()) {
-                    lambda_seq = build_log10_seq(lasco_bounds_default.first, lasco_bounds_default.second, lasco_step_default);
-                } else {
-                    auto bounds = fine_bounds_gcv.at(m.name);
-                    lambda_seq = build_log10_seq(bounds.first, bounds.second, fine_step_default);
-                }
 
                 vector_t scores(lambda_seq.size());
                 for (size_t i = 0; i < lambda_seq.size(); ++i) {
