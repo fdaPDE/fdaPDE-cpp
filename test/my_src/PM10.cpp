@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 #include <cmath>
+#include <algorithm>
+#include <limits>
 #include "my_fun.h"
 
 #include <chrono>
@@ -22,6 +24,46 @@ struct MethodSpec {
     std::string name;
     bool enabled;
 };
+
+// Colonne di fit_info.csv (fit sui dati completi, fold = 0) e di cv_fold_info.csv (una riga per fold della CV).
+// lambda_at_edge: lambda sul bordo della griglia (per hetero8 la griglia lasca), con il criterio di warn_lambda_at_edge.
+// Solo hetero8: n_iter, converged, rho e il minimo di n_i - edf_i lungo le iterazioni; per gli altri modelli NaN.
+// Per i modelli a varianza unica sigma_sq_p = sigma_sq_a = sigma^2
+const std::vector<std::string> fit_info_colnames = {
+    "fold", "n_p_train", "n_a_train", "n_p_test", "n_a_test", "lambda", "lambda_at_edge",
+    "n_iter", "converged", "sigma_sq_p", "sigma_sq_a", "rho", "min_rdf_p", "min_rdf_a"};
+
+bool lambda_at_edge(double lambda, const std::vector<double>& lambda_seq) {
+    const double log10_lambda = std::log10(lambda);
+    return log10_lambda <= std::log10(lambda_seq.front()) + 1e-9 || log10_lambda >= std::log10(lambda_seq.back()) - 1e-9;
+}
+
+vector_t fit_info_row(unsigned int fold, unsigned int n_p_train, unsigned int n_a_train, unsigned int n_p_test,
+                      unsigned int n_a_test, const std::string& method, const HeteroSRPDEResults& res, double lambda,
+                      const std::vector<double>& lambda_seq, const ModelConfig& cfg) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    vector_t row = vector_t::Constant(fit_info_colnames.size(), nan);
+    row.head(10) << fold, n_p_train, n_a_train, n_p_test, n_a_test, lambda, lambda_at_edge(lambda, lambda_seq),
+                    nan, nan, res.sigma_sq_p;
+    row[10] = res.sigma_sq_A;
+    if (method == "hetero8") {
+        // convergenza: l'iterazione si ferma prima di max_iter solo se il criterio relativo e' soddisfatto;
+        // se arriva a max_iter si controlla l'ultima variazione relativa delle varianze
+        const auto& sp = res.sigma_sq_p_history;
+        const auto& sa = res.sigma_sq_A_history;
+        bool converged = res.n_iter < cfg.max_iter;
+        if (!converged && sp.size() >= 2) {
+            const size_t k = sp.size() - 1;
+            converged = std::max(std::abs(sp[k] - sp[k - 1]) / sp[k - 1], std::abs(sa[k] - sa[k - 1]) / sa[k - 1]) <= cfg.tol;
+        }
+        row[7] = res.n_iter;
+        row[8] = converged;
+        row[11] = res.sigma_sq_p / res.sigma_sq_A;
+        row[12] = *std::min_element(res.rdf_p_history.begin(), res.rdf_p_history.end());
+        row[13] = *std::min_element(res.rdf_a_history.begin(), res.rdf_a_history.end());
+    }
+    return row;
+}
 
 int run_pm10_cosp();
 
@@ -41,7 +83,8 @@ int run_pm10_cosp() {
     const std::string mesh_dir = R_path + "mesh/convex_hull/canotto_fine/";
     const std::string data_dir = R_path + "data" + resolution_CAMS + "/";
     const std::string results_dir = R_path + "results" + resolution_CAMS + "/";
-    const unsigned int n_folds = read_scalar(data_dir + "n_folds.csv"); 
+    // Fold della CV spaziale (blocchi sull'insieme {stazioni + centroidi delle celle}), scritti da PM10_COSP.R
+    const unsigned int n_folds = read_scalar(data_dir + "n_folds.csv");
     const double domain_area = read_scalar(data_dir + "domain_area.csv");
 
     // ==================== 2. SETUP MESH E FISICA ===============================
@@ -87,21 +130,21 @@ int run_pm10_cosp() {
     const bool compute_kfold_error = true; 
 
     const std::string gcv_seq_type = "fine";
-    const std::pair<double, double> lasco_bounds_default = {-9.0, 2.0};
+    const std::pair<double, double> lasco_bounds_default = {-8.0, 2.0};
     const double lasco_step_default = 0.50;
     const double fine_step_default  = 0.05;
-    const double fine_half_window_xu = 1.0;
+    const double fine_half_window_xu = 2.0;
 
     // Mappa Phi(rho) per hetero8 (diagnostica del punto fisso, scritta in hetero8/rho_map.csv): griglia
     // rho = rho_hat * 10^e, con rho_hat stimato da hetero8 ed e da rho_map_bounds.first a .second a passo rho_map_step
-    const bool run_rho_map = false;
+    const bool run_rho_map = true;
     const std::pair<double, double> rho_map_bounds = {-2.0, 2.0};
     const double rho_map_step = 0.25;
 
     std::map<std::string, std::pair<double, double>> fine_bounds_gcv = {
-        {"naive",      {-7.0, -5.0}},
-        {"only_point", {-6.0, -4.0}},
-        {"only_area",  {-13.0, -10.0}}
+        {"naive",      {-8.0, -1.0}},
+        {"only_point", {-8.0, -1.0}},
+        {"only_area",  {-8.0, -1.0}}
     };
 
     std::vector<MethodSpec> methods = {
@@ -160,6 +203,7 @@ int run_pm10_cosp() {
     // ==================== 6. SELEZIONE GCV, FIT E K-FOLD CV ====================
 
     std::string tag = "gcv_" + gcv_seq_type;
+    const std::vector<double> lasco_seq_xu = build_log10_seq(lasco_bounds_default.first, lasco_bounds_default.second, lasco_step_default);
 
     for (const auto& m : methods) {
 
@@ -193,6 +237,9 @@ int run_pm10_cosp() {
             save_scalar(out_dir + "time_" + tag + ".csv", elapsed_s);
 
             save_fit_results(out_dir, "gcv", res_xu, false);
+            write_csv(out_dir + "fit_info.csv",
+                      matrix_t(fit_info_row(0, n_points, n_areal, 0, 0, m.name, res_xu, best_lambda, lasco_seq_xu, cfg).transpose()),
+                      fit_info_colnames);
 
             if (run_rho_map) {
                 std::cout << "  --- Mappa Phi(rho)..." << std::endl;
@@ -239,19 +286,24 @@ int run_pm10_cosp() {
             double elapsed_run_s = std::chrono::duration<double>(t_run_end - t_run_start).count();
 
             save_fit_results(out_dir, "gcv", res, is_single_variance);
+            write_csv(out_dir + "fit_info.csv",
+                      matrix_t(fit_info_row(0, n_points, n_areal, 0, 0, m.name, res, best_lambda, lambda_seq, cfg).transpose()),
+                      fit_info_colnames);
             save_scalar(out_dir + "time_run_" + tag + ".csv", elapsed_run_s);
         }
 
 
         /**************************** CROSS VALIDATION *******************************/
 
-        // Calcolo K-fold CV error per il confronto tra modelli
+        // K-fold CV spaziale per il confronto tra modelli: in ogni fold si ripetono la scelta di lambda e il fit
+        // senza i dati del fold, e si predicono i dati tolti
         if(compute_kfold_error){
 
             std::cout << "Running spatial K-fold CV for " << m.name << "..." << std::endl;
             vector_t cv_rmse_point(n_folds);
             vector_t cv_rmse_area(n_folds);
             vector_t cv_rmse_total(n_folds);
+            matrix_t cv_fold_info(n_folds, fit_info_colnames.size());
 
             for(unsigned int k = 1; k <= n_folds; ++k) {
 
@@ -315,6 +367,8 @@ int run_pm10_cosp() {
                                                     fine_half_window_xu, fine_step_default,
                                                     cfg, dummy_seq);
                     f_fold = res_fold.f;
+                    cv_fold_info.row(k - 1) = fit_info_row(k, n_p_tr, n_a_tr, idx_p_test.size(), idx_a_test.size(), m.name,
+                                                           res_fold, res_fold.lambda_opt, lasco_seq_xu, cfg).transpose();
                 } else {
                     vector_t fold_gcv_scores(lambda_seq.size());
                     for (size_t i = 0; i < lambda_seq.size(); ++i) {
@@ -328,6 +382,8 @@ int run_pm10_cosp() {
 
                     auto res_fold = dispatch_model(m.name, n_p_tr, n_a_tr, n_dofs, D_tr, Psi_tr, R1, R0, y_tr, u, lambda_fold_opt, cfg);
                     f_fold = res_fold.f;
+                    cv_fold_info.row(k - 1) = fit_info_row(k, n_p_tr, n_a_tr, idx_p_test.size(), idx_a_test.size(), m.name,
+                                                           res_fold, lambda_fold_opt, lambda_seq, cfg).transpose();
                 }
 
                 vector_t fn_pred_full = Psi * f_fold;
@@ -352,9 +408,8 @@ int run_pm10_cosp() {
 
             write_csv(out_dir + "cv_rmse_point.csv", cv_rmse_point);
             write_csv(out_dir + "cv_rmse_area.csv", cv_rmse_area);
-            write_csv(out_dir + "cv_rmse_total.csv", cv_rmse_total);            
-
-
+            write_csv(out_dir + "cv_rmse_total.csv", cv_rmse_total);
+            write_csv(out_dir + "cv_fold_info.csv", cv_fold_info, fit_info_colnames);
         }
 
     }

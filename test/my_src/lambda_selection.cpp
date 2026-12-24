@@ -52,7 +52,7 @@ int test_2() {
     cfg.random_seed = 37;
     cfg.random_seed_p = 17;
     cfg.random_seed_A = 23;
-    cfg.tol = 1e-4;              // hetero8: tolleranza relativa delta sulle varianze; hetero: tolleranza sulla funzione obiettivo
+    cfg.tol = 1e-4;              // hetero8 e hetero9: tolleranza relativa delta sulle varianze; hetero: tolleranza sulla funzione obiettivo
     cfg.max_iter = 50;
     cfg.verbose = false;
     cfg.init_with_residuals = init_with_residuals;
@@ -61,17 +61,18 @@ int test_2() {
     // ==================== 3. SELEZIONE MODELLI DA ESEGUIRE =====================
 
     const bool hetero_fit     = false;
-    const bool hetero8_fit    = true;
-    const bool naive_fit      = true;
-    const bool only_point_fit = true;
-    const bool only_area_fit  = true;
+    const bool hetero8_fit    = false;
+    const bool hetero9_fit    = true;
+    const bool naive_fit      = false;
+    const bool only_point_fit = false;
+    const bool only_area_fit  = false;
 
 
     // ==================== 4. GRIGLIE LAMBDA (GCV) =============================
 
     const std::string gcv_seq_type = "fine"; // "lasco" o "fine"
 
-    // Griglie di lambda (esponenti in base 10), scelte per il trial 11. lasco_bounds_default: griglia iniziale di hetero8
+    // Griglie di lambda (esponenti in base 10). lasco_bounds_default: griglia iniziale di hetero8
     // e, con gcv_seq_type = "lasco", dei modelli base; fine_bounds_gcv: griglie fini dei modelli (hetero8 la usa solo con
     // gcv_fixed_grid). Se il lambda scelto e' su un estremo della griglia il programma lo segnala; troppo in basso i modelli
     // tendono a interpolare i dati.
@@ -92,6 +93,7 @@ int test_2() {
     std::map<std::string, std::pair<double, double>> fine_bounds_gcv = {
         {"hetero",     {-8.0,  -1.0}},
         {"hetero8",    {-8.0,  -1.0}},
+        {"hetero9",    {-8.0,  -1.0}},
         {"naive",      {-8.0,  -1.0}},
         {"only_point", {-8.0,  -1.0}},
         {"only_area",  {-8.0,  -1.0}}
@@ -102,6 +104,7 @@ int test_2() {
     std::vector<MethodSpec> methods = {
         {"hetero",     hetero_fit},
         {"hetero8",    hetero8_fit},
+        {"hetero9",    hetero9_fit},
         {"naive",      naive_fit},
         {"only_point", only_point_fit},
         {"only_area",  only_area_fit}
@@ -110,7 +113,7 @@ int test_2() {
 
     // ==================== SETUP MESH E FISICA ==================================
 
-    // mesh dal trial 7 in poi: 26 nodi per lato su [0, L]^2, allineata alle celle areali (come mesh_name in Test_2.R)
+    // mesh: 26 nodi per lato su [0, L]^2, allineata alle celle areali (come mesh_name in Test_2.R)
     const std::string mesh_dir = "my_data/mesh/square_L10_26x26/";
     Eigen::Matrix<double, Dynamic, Dynamic> points = read_csv<double>(mesh_dir + "points.csv").as_matrix();
     Eigen::Matrix<int, Dynamic, Dynamic> elements = read_csv<int>(mesh_dir + "elements.csv").as_matrix();
@@ -196,15 +199,21 @@ int test_2() {
                 lambda_seq = build_log10_seq(bounds.first, bounds.second, fine_step_default);
             }
 
-            if (m.name == "hetero8") {
+            if (m.name == "hetero8" || m.name == "hetero9") {
 
                 auto t_start = std::chrono::high_resolution_clock::now();
                 std::vector<double> final_lambda_seq;
-                auto res_xu = run_hetero8_srpde(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u,
-                                                lasco_bounds_default, lasco_step_default,
-                                                fine_half_window_xu, fine_step_default,
-                                                cfg, final_lambda_seq,
-                                                gcv_fixed_grid ? lambda_seq : std::vector<double>{});
+                HeteroSRPDEResults res_xu;
+                if (m.name == "hetero8") {
+                    res_xu = run_hetero8_srpde(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u,
+                                               lasco_bounds_default, lasco_step_default,
+                                               fine_half_window_xu, fine_step_default,
+                                               cfg, final_lambda_seq,
+                                               gcv_fixed_grid ? lambda_seq : std::vector<double>{});
+                } else {
+                    res_xu = run_hetero9_srpde(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_seq, cfg);
+                    final_lambda_seq = lambda_seq;
+                }
 
                 auto t_end = std::chrono::high_resolution_clock::now();
                 elapsed_s = std::chrono::duration<double>(t_end - t_start).count();                                
@@ -213,12 +222,12 @@ int test_2() {
                 write_csv(out_dir + "lambdas_seq_" + tag + ".csv", final_lambda_seq);
                 write_csv(out_dir + "gcv_scores_" + gcv_seq_type + ".csv", res_xu.gcv_scores);
                 save_scalar(out_dir + "lambda_opt_" + tag + ".csv", res_xu.lambda_opt);
-                write_csv(out_dir + "lambda_history_gcv.csv", res_xu.lambda_history);
-                save_scalar(out_dir + "time_" + tag + ".csv", elapsed_s);  // per hetero8 questo e' il tempo totale.
+                if (m.name == "hetero8") write_csv(out_dir + "lambda_history_gcv.csv", res_xu.lambda_history);
+                save_scalar(out_dir + "time_" + tag + ".csv", elapsed_s);  // per hetero8 e hetero9 questo e' il tempo totale.
 
                 save_fit_results(out_dir, "gcv", res_xu, false);
 
-                if (run_rho_map) {
+                if (m.name == "hetero8" && run_rho_map) {
                     std::cout << "  --- Mappa Phi(rho)..." << std::endl;
                     const double rho_hat = res_xu.sigma_sq_p / res_xu.sigma_sq_A;
                     std::vector<double> rho_seq = build_log10_seq(rho_map_bounds.first, rho_map_bounds.second, rho_map_step);

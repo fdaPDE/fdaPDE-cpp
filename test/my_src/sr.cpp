@@ -85,7 +85,7 @@ int test_2() {
 
     // ==================== SETUP MESH E FISICA ==================================
 
-    // mesh dal trial 7 in poi: 26 nodi per lato su [0, L]^2, allineata alle celle areali (come mesh_name in Test_2.R)
+    // mesh: 26 nodi per lato su [0, L]^2, allineata alle celle areali (come mesh_name in Test_2.R)
     const std::string mesh_dir = "my_data/mesh/square_L10_26x26/";
     Eigen::Matrix<double, Dynamic, Dynamic> points = read_csv<double>(mesh_dir + "points.csv").as_matrix();
     Eigen::Matrix<int, Dynamic, Dynamic> elements = read_csv<int>(mesh_dir + "elements.csv").as_matrix();

@@ -1,6 +1,9 @@
 #ifndef MY_FUN_H
 #define MY_FUN_H
 
+// Riferimenti nei commenti: "report" = point_areal_srpde_support_gcv_report (run_hetero9_srpde),
+// "report Xu" = point_areal_srpde_xu_report (run_hetero8_srpde)
+
 #include <fdaPDE/fdapde.h>
 
 #include <algorithm>
@@ -192,7 +195,7 @@ inline void ensure_dir(const std::string& dir) {
     std::filesystem::create_directories(dir);
 }
 
-// Calcola edf_i(lambda), somma delle 4 tracce (report, eq. edf; Xu 2009, eq. 39):
+// Calcola edf_i(lambda), somma delle 4 tracce (report Xu, eq. edf; Xu 2009, eq. 39):
 // tr(N_lambda^{-1} N_i) + lambda * tr(C N_lambda^{-1} N_i)
 // + lambda^2 * tr(C^2 N_lambda^{-1} N_i) + lambda^3 * tr(C^3 N_lambda^{-1} N_i)
 // dove C = N_lambda^{-1} P, P = R1^T R0^{-1} R1 e N_i = Psi_i^T [WD]_ii Psi_i / (n|D|).
@@ -258,7 +261,7 @@ inline void check_factorization(const Eigen::SparseLU<sparse_matrix_t>& lu, cons
     }
 }
 
-// GCV pesata V(lambda | rho) (report, eq. gcv; Xu 2009, eq. 28a)
+// GCV pesata V(lambda | rho) (report Xu, eq. gcv; Xu 2009, eq. 28a)
 inline double compute_xu_weighted_gcv(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
                                       double domain_area, const sparse_matrix_t& D_matrix,
                                       const sparse_matrix_t& Psi, const sparse_matrix_t& R1,
@@ -304,16 +307,52 @@ inline double compute_xu_weighted_gcv(unsigned int n_points, unsigned int n_area
     return num / den;
 }
 
+// GCV per supporto (report, eq. gcv): GCV(lambda | rho) = (1/n) [RSS_p / (1 - tr S_pp / n_p)^2 + RSS_a / (1 - tr S_aa / n_a)^2],
+// con RSS_p = sum_i r_i^2 e RSS_a = sum_j |B_j| r_j^2. rho entra solo nel fit, cioe' in r e S
+inline double compute_support_gcv(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                                  double domain_area, const sparse_matrix_t& D_matrix,
+                                  const sparse_matrix_t& Psi, const sparse_matrix_t& R1,
+                                  const sparse_matrix_t& R0, const vector_t& y, const vector_t& u,
+                                  double lambda, double rho, unsigned int random_seed_p, unsigned int random_seed_A) {
+
+    const sparse_matrix_t W = build_block_W(n_points, n_areal, domain_area, 1.0, rho);
+
+    SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
+    Eigen::SparseLU<sparse_matrix_t> invA(A);
+    check_factorization(invA, "compute_support_gcv", lambda);
+
+    vector_t rhs = vector_t::Zero(2 * n_dofs);
+    rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
+    rhs.bottomRows(n_dofs) = u;
+
+    // Residui non corretti r = (I - S) y
+    const vector_t r = y - Psi * invA.solve(rhs).topRows(n_dofs);
+    const double RSS_p = r.head(n_points).squaredNorm();
+    const double RSS_a = (r.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
+
+    // n_i - tr S_ii: il criterio e' definito solo se entrambi sono positivi
+    const double dor_p = n_points - edf(D_matrix, W, Psi, n_dofs, invA, EdfTarget::Points, n_points, 100, random_seed_p);
+    const double dor_a = n_areal - edf(D_matrix, W, Psi, n_dofs, invA, EdfTarget::Areal, n_points, 100, random_seed_A);
+    if (dor_p <= 1e-12 || dor_a <= 1e-12) {
+        std::cout << "  WARNING compute_support_gcv: GCV not defined at lambda = " << lambda << " (n_p - tr S_pp = " << dor_p
+                  << ", n_a - tr S_aa = " << dor_a << ")" << std::endl;
+        return std::numeric_limits<double>::max();
+    }
+
+    return (RSS_p / std::pow(dor_p / n_points, 2) + RSS_a / std::pow(dor_a / n_areal, 2)) / (n_points + n_areal);
+}
+
 // Errore se il forcing u non e' nullo: la correzione del bias dei residui (xu_variance_step) vale solo per u = 0
-// (report, Section 4.1)
+// (report Xu, Section 4.1)
 inline void check_zero_forcing(const vector_t& u, const std::string& caller) {
     if ((u.array() != 0.0).any()) {
         throw std::invalid_argument(caller + ": the bias correction of the residuals is implemented only for a zero forcing term (u = 0).");
     }
 }
 
-// Errore se n_i - edf_i <= 0. Il valore esatto e' sempre >= 0 (report, Proposition 2) e vale 0 solo se il supporto i e'
-// interpolato; la stima di Hutchinson di edf_i puo' invece superare n_i quando n_i - edf_i e' sotto l'errore Monte Carlo
+// Errore se n_i - edf_i <= 0. Il valore esatto e' sempre >= 0 (report, Proposition 3; report Xu, Proposition 2)
+// e vale 0 solo se il supporto i e' interpolato. Salvo arrotondamenti, la stima di Hutchinson di edf_i non supera n_i per
+// i punti e per aree tutte uguali; con aree diverse puo' superarlo quando n_i - edf_i e' sotto l'errore Monte Carlo
 inline void check_rdf(double rdf, const std::string& name, double lambda, double rho) {
     if (!(rdf > 0.0)) {
         std::ostringstream msg;
@@ -360,7 +399,7 @@ struct HeteroSRPDEResults {
     double lambda_opt = 0.0;
     vector_t gcv_scores = {};
     std::vector<double> lambda_history = {};
-    // Diagnostica del passo delle varianze di run_hetero8_srpde, una voce per iterazione (report, Section 4)
+    // Diagnostica del passo delle varianze di run_hetero8_srpde e run_hetero9_srpde, una voce per iterazione (report Xu, Section 4)
     std::vector<double> rho_history = {};        // rho aggiornato
     std::vector<double> rss_bar_p_history = {};  // r_bar^(p)T r_bar^(p)
     std::vector<double> rss_bar_a_history = {};  // r_bar^(a)T D_a r_bar^(a)
@@ -383,14 +422,14 @@ struct ModelConfig {
     unsigned int random_seed_p = 17;
     unsigned int random_seed_A = 23;
     unsigned int random_seed = 37;
-    double tol = 1e-4;            // run_hetero8_srpde: tolleranza RELATIVA delta, max_i |sigma_i^2(k+1) - sigma_i^2(k)| / sigma_i^2(k) <= delta;
+    double tol = 1e-4;            // run_hetero8_srpde e run_hetero9_srpde: tolleranza RELATIVA delta, max_i |sigma_i^2(k+1) - sigma_i^2(k)| / sigma_i^2(k) <= delta;
                                   // run_hetero_srpde: tolleranza assoluta sulla funzione obiettivo
     unsigned int max_iter = 50;
     bool verbose = false;
     bool init_with_residuals = false;
 };
 
-// Risultato del passo delle varianze a (lambda, rho) fissati (report, Section 4)
+// Risultato del passo delle varianze a (lambda, rho) fissati (report Xu, Section 4)
 struct XuVarianceStep {
     vector_t f;
     vector_t g;
@@ -601,7 +640,7 @@ inline double gcv_score(const std::string& method,
 
 /******************************** ITERATIVE GCV DI XU (2009): run_hetero8_srpde ********************************/
 
-// Varianze iniziali (report, Algorithm, step 0a): varianze empiriche dei dati oppure, con cfg.init_with_residuals,
+// Varianze iniziali (report Xu, Algorithm, step 0a): varianze empiriche dei dati oppure, con cfg.init_with_residuals,
 // dei residui dei fit only_point e only_area con lambda scelto dalla GCV standard sulla griglia lasca
 inline std::pair<double, double> xu_initial_variances(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
                                                       const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
@@ -640,7 +679,7 @@ inline std::pair<double, double> xu_initial_variances(unsigned int n_points, uns
             empirical_areal_variance(y.tail(n_areal) - res_a.fitted, D_matrix, n_points)};
 }
 
-// Passo delle varianze a (lambda, rho) fissati (report, Section 4; Xu 2009, eq. 39):
+// Passo delle varianze a (lambda, rho) fissati (report Xu, Section 4; Xu 2009, eq. 39):
 // sigma_i^2 = r_bar^(i)T D_i r_bar^(i) / (n_i - edf_i(lambda)), con r_bar i residui corretti per il bias
 inline XuVarianceStep xu_variance_step(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
                                        const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
@@ -663,8 +702,8 @@ inline XuVarianceStep xu_variance_step(unsigned int n_points, unsigned int n_are
     vs.fitted = Psi * vs.f;
     vs.r = y - vs.fitted;
 
-    // Residui corretti per il bias (report, eq. biascorr): r_bar = r - lambda Psi C f. Il prodotto lambda C f si ottiene
-    // risolvendo il sistema di sella con termine noto (0, R1 f) (report, Remark "Computing products with lambda C"); vale per u = 0
+    // Residui corretti per il bias (report Xu, eq. biascorr): r_bar = r - lambda Psi C f. Il prodotto lambda C f si ottiene
+    // risolvendo il sistema di sella con termine noto (0, R1 f) (report Xu, Remark "Computing products with lambda C"); vale per u = 0
     vector_t rhs_bias = vector_t::Zero(2 * n_dofs);
     rhs_bias.bottomRows(n_dofs) = R1 * vs.f;
     vector_t lambda_C_f = invA.solve(rhs_bias).topRows(n_dofs);
@@ -673,20 +712,18 @@ inline XuVarianceStep xu_variance_step(unsigned int n_points, unsigned int n_are
     vs.rss_bar_p = r_bar.head(n_points).squaredNorm();
     vs.rss_bar_a = (r_bar.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
 
-    // edf_i(lambda) con lo stimatore di Hutchinson (report, eq. edf) e gradi di liberta' residui n_i - edf_i
+    // edf_i(lambda) con lo stimatore di Hutchinson (report Xu, eq. edf) e gradi di liberta' residui n_i - edf_i
     vs.edf_p = edf_xu_block(D_matrix, W, Psi, R1, n_dofs, invA, EdfTarget::Points, n_points, 100, cfg.random_seed_p);
     vs.edf_a = edf_xu_block(D_matrix, W, Psi, R1, n_dofs, invA, EdfTarget::Areal, n_points, 100, cfg.random_seed_A);
     vs.rdf_p = static_cast<double>(n_points) - vs.edf_p;
     vs.rdf_a = static_cast<double>(n_areal)  - vs.edf_a;
-    check_rdf(vs.rdf_p, "n_p - edf_p", lambda, rho);
-    check_rdf(vs.rdf_a, "n_a - edf_a", lambda, rho);
 
     vs.sigma_sq_p = vs.rss_bar_p / vs.rdf_p;
     vs.sigma_sq_a = vs.rss_bar_a / vs.rdf_a;
     return vs;
 }
 
-// Passo di smoothing a rho fissato (report, eq. gcv; Xu 2009, eq. 28a): lambda = argmin V(lambda | rho) sulla griglia.
+// Passo di smoothing a rho fissato (report Xu, eq. gcv; Xu 2009, eq. 28a): lambda = argmin V(lambda | rho) sulla griglia.
 // Restituisce lambda e i punteggi GCV sulla griglia
 inline std::pair<double, vector_t> xu_select_lambda(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
                                                     const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
@@ -704,7 +741,50 @@ inline std::pair<double, vector_t> xu_select_lambda(unsigned int n_points, unsig
     return {lambda_seq[min_idx], gcv_scores};
 }
 
-// Hetero (v8): iterative GCV (Xu, Geophys. J. Int., 2009, Section 3; report, Section 5.2)
+// Aggiunge a res le storie dell'iterazione corrente: funzione obiettivo e perdite a (lambda, rho), passo delle varianze vs
+inline void push_iteration_history(HeteroSRPDEResults& res, const XuVarianceStep& vs, unsigned int n_points, unsigned int n_areal,
+                                   const sparse_matrix_t& D_matrix, const sparse_matrix_t& R0,
+                                   double lambda, double rho, const ModelConfig& cfg) {
+    const double RSS_p = vs.r.head(n_points).squaredNorm();
+    const double RSS_a = (vs.r.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
+    const double data_loss = (RSS_p + rho * RSS_a) / (static_cast<double>(n_points + n_areal) * cfg.domain_area);
+    res.obj_history.push_back(data_loss + ftPf(lambda, vs.g, R0));
+    res.loss_p_history.push_back(RSS_p / (static_cast<double>(n_points) * cfg.domain_area));
+    res.loss_A_history.push_back((rho * RSS_a) / (static_cast<double>(n_areal) * cfg.domain_area));
+    res.loss_global_history.push_back(data_loss);
+    res.sigma_sq_p_history.push_back(vs.sigma_sq_p);
+    res.sigma_sq_A_history.push_back(vs.sigma_sq_a);
+    res.rho_history.push_back(vs.sigma_sq_p / vs.sigma_sq_a);
+    res.rss_bar_p_history.push_back(vs.rss_bar_p);
+    res.rss_bar_a_history.push_back(vs.rss_bar_a);
+    res.edf_p_history.push_back(vs.edf_p);
+    res.edf_a_history.push_back(vs.edf_a);
+    res.rdf_p_history.push_back(vs.rdf_p);
+    res.rdf_a_history.push_back(vs.rdf_a);
+}
+
+// Fit SRPDE pesato a (lambda, rho) fissati, con pesi W/(n|D|) e W = diag(I, rho I): scrive f, g, fitted ed edfs in res
+inline void weighted_srpde_fit(HeteroSRPDEResults& res, unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                               const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                               const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                               const vector_t& y, const vector_t& u, double lambda, double rho, const ModelConfig& cfg) {
+    sparse_matrix_t W = build_block_W(n_points, n_areal, cfg.domain_area, 1.0, rho);
+    SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
+    Eigen::SparseLU<sparse_matrix_t> invA(A);
+    check_factorization(invA, "weighted_srpde_fit", lambda);
+
+    vector_t rhs = vector_t::Zero(2 * n_dofs);
+    rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
+    rhs.bottomRows(n_dofs) = u;
+
+    vector_t sol = invA.solve(rhs);
+    res.f = sol.topRows(n_dofs);
+    res.g = sol.bottomRows(n_dofs);
+    res.fitted = Psi * res.f;
+    res.edfs = edf(D_matrix, W, Psi, n_dofs, invA, EdfTarget::Global, n_points, 100, cfg.random_seed);
+}
+
+// Hetero (v8): iterative GCV (Xu, Geophys. J. Int., 2009, Section 3; report Xu, Section 5.2)
 // lasco_bounds, lasco_step: griglia lasca di lambda (in log10) per l'inizializzazione
 // fine_half_window, fine_step: griglia fine centrata nel lambda corrente (in log10)
 // final_lambda_seq_out: ultima griglia di lambda usata, cioe' quella dei gcv_scores restituiti
@@ -722,7 +802,6 @@ HeteroSRPDEResults run_hetero8_srpde(unsigned int n_points, unsigned int n_areal
                                      const std::vector<double>& fixed_seq = {}) {
 
     check_zero_forcing(u, "run_hetero8_srpde");
-    const unsigned int n = n_points + n_areal;
     const std::vector<double> lasco_seq = build_log10_seq(lasco_bounds.first, lasco_bounds.second, lasco_step);
     const bool use_fixed_seq = !fixed_seq.empty();
     const std::vector<double>& init_seq = use_fixed_seq ? fixed_seq : lasco_seq;  // griglia della prima ricerca di lambda
@@ -754,6 +833,8 @@ HeteroSRPDEResults run_hetero8_srpde(unsigned int n_points, unsigned int n_areal
 
         // ------STEP 1: passo delle varianze a (lambda, rho) correnti------
         const XuVarianceStep vs = xu_variance_step(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda, rho, cfg);
+        check_rdf(vs.rdf_p, "n_p - edf_p", lambda, rho);
+        check_rdf(vs.rdf_a, "n_a - edf_a", lambda, rho);
         sigma_sq_p = vs.sigma_sq_p;
         sigma_sq_A = vs.sigma_sq_a;
         rho = sigma_sq_p / sigma_sq_A;
@@ -764,23 +845,8 @@ HeteroSRPDEResults run_hetero8_srpde(unsigned int n_points, unsigned int n_areal
                                                         final_lambda_seq_out, rho, cfg);
 
         // Storie per la diagnostica: funzione obiettivo e perdite a (lambda_old, rho_old), passo delle varianze
-        double RSS_p = vs.r.head(n_points).squaredNorm();
-        double RSS_a = (vs.r.tail(n_areal).array().square() * D_matrix.diagonal().tail(n_areal).array()).sum();
-        double data_loss = (RSS_p + rho_old * RSS_a) / (static_cast<double>(n) * cfg.domain_area);
-        res.obj_history.push_back(data_loss + ftPf(lambda_old, vs.g, R0));
-        res.loss_p_history.push_back(RSS_p / (static_cast<double>(n_points) * cfg.domain_area));
-        res.loss_A_history.push_back((rho_old * RSS_a) / (static_cast<double>(n_areal) * cfg.domain_area));
-        res.loss_global_history.push_back(data_loss);
-        res.sigma_sq_p_history.push_back(sigma_sq_p);
-        res.sigma_sq_A_history.push_back(sigma_sq_A);
+        push_iteration_history(res, vs, n_points, n_areal, D_matrix, R0, lambda_old, rho_old, cfg);
         res.lambda_history.push_back(lambda);
-        res.rho_history.push_back(rho);
-        res.rss_bar_p_history.push_back(vs.rss_bar_p);
-        res.rss_bar_a_history.push_back(vs.rss_bar_a);
-        res.edf_p_history.push_back(vs.edf_p);
-        res.edf_a_history.push_back(vs.edf_a);
-        res.rdf_p_history.push_back(vs.rdf_p);
-        res.rdf_a_history.push_back(vs.rdf_a);
 
         res.n_iter++;
 
@@ -811,20 +877,7 @@ HeteroSRPDEResults run_hetero8_srpde(unsigned int n_points, unsigned int n_areal
     }
 
     // Fit finale a (lambda, rho) finali
-    sparse_matrix_t W_final = build_block_W(n_points, n_areal, cfg.domain_area, 1.0, rho);
-    SparseBlockMatrix<double, 2, 2> A_final(-Psi.transpose() * D_matrix * W_final * Psi, lambda * R1.transpose(), R1, R0);
-    Eigen::SparseLU<sparse_matrix_t> invA_final(A_final);
-    check_factorization(invA_final, "run_hetero8_srpde (final fit)", lambda);
-
-    vector_t rhs_final = vector_t::Zero(2 * n_dofs);
-    rhs_final.topRows(n_dofs) = -Psi.transpose() * D_matrix * W_final * y;
-    rhs_final.bottomRows(n_dofs) = u;
-
-    vector_t sol_final = invA_final.solve(rhs_final);
-    res.f = sol_final.topRows(n_dofs);
-    res.g = sol_final.bottomRows(n_dofs);
-    res.fitted = Psi * res.f;
-    res.edfs = edf(D_matrix, W_final, Psi, n_dofs, invA_final, EdfTarget::Global, n_points, 100, cfg.random_seed);
+    weighted_srpde_fit(res, n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda, rho, cfg);
     res.sigma_sq_p = sigma_sq_p;
     res.sigma_sq_A = sigma_sq_A;
     res.lambda_opt = lambda;
@@ -859,6 +912,8 @@ inline matrix_t xu_rho_map(unsigned int n_points, unsigned int n_areal, unsigned
         out(k, 1) = lambda;
         try {
             const XuVarianceStep vs = xu_variance_step(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda, rho, cfg);
+            check_rdf(vs.rdf_p, "n_p - edf_p", lambda, rho);
+            check_rdf(vs.rdf_a, "n_a - edf_a", lambda, rho);
             out.row(k).tail(9) << vs.sigma_sq_p, vs.sigma_sq_a, vs.sigma_sq_p / vs.sigma_sq_a,
                                   vs.rss_bar_p, vs.rss_bar_a, vs.edf_p, vs.edf_a, vs.rdf_p, vs.rdf_a;
         } catch (const std::runtime_error& e) {
@@ -866,6 +921,84 @@ inline matrix_t xu_rho_map(unsigned int n_points, unsigned int n_areal, unsigned
         }
     }
     return out;
+}
+
+/*************************** FPIRLS A LAMBDA FISSATO, LAMBDA CON LA GCV: run_hetero9_srpde ***************************/
+
+// FPIRLS a lambda fissato: a ogni iterazione il fit SRPDE pesato con il rho corrente e l'aggiornamento delle varianze con il
+// passo delle varianze (xu_variance_step), fino alla convergenza delle varianze (variazione relativa <= cfg.tol).
+// Se n_i - edf_i <= 0 la varianza del supporto i non e' definita: avviso a schermo, e restano le ultime varianze valide
+inline HeteroSRPDEResults xu_fpirls(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                                    const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                                    const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                                    const vector_t& y, const vector_t& u, double lambda,
+                                    double init_sigma_sq_p, double init_sigma_sq_a, const ModelConfig& cfg) {
+    HeteroSRPDEResults res;
+    res.lambda_opt = lambda;
+    res.sigma_sq_p = init_sigma_sq_p;
+    res.sigma_sq_A = init_sigma_sq_a;
+    bool converged = false;
+
+    while (res.n_iter < cfg.max_iter && !converged) {
+        const double rho = res.sigma_sq_p / res.sigma_sq_A;
+        const XuVarianceStep vs = xu_variance_step(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda, rho, cfg);
+        push_iteration_history(res, vs, n_points, n_areal, D_matrix, R0, lambda, rho, cfg);
+        res.n_iter++;
+
+        if (vs.rdf_p <= 0.0 || vs.rdf_a <= 0.0) {
+            std::cout << "  WARNING run_hetero9_srpde: n_i - edf_i <= 0 at lambda = " << lambda << " (n_p - edf_p = "
+                      << vs.rdf_p << ", n_a - edf_a = " << vs.rdf_a << ")" << std::endl;
+            return res;
+        }
+
+        const double rel_change_p = std::abs(vs.sigma_sq_p - res.sigma_sq_p) / res.sigma_sq_p;
+        const double rel_change_a = std::abs(vs.sigma_sq_a - res.sigma_sq_A) / res.sigma_sq_A;
+        converged = std::max(rel_change_p, rel_change_a) <= cfg.tol;
+        res.sigma_sq_p = vs.sigma_sq_p;
+        res.sigma_sq_A = vs.sigma_sq_a;
+    }
+
+    if (!converged) {
+        std::cout << "  WARNING run_hetero9_srpde: no convergence in " << cfg.max_iter << " iterations at lambda = " << lambda
+                  << " (relative tolerance " << cfg.tol << ")" << std::endl;
+    }
+    return res;
+}
+
+// Hetero (v9): per ogni lambda di lambda_seq un FPIRLS a lambda fissato, con le stesse varianze iniziali; lambda minimizza la
+// GCV per supporto (compute_support_gcv) con il rho a convergenza dell'FPIRLS (report, Section 5). Le storie restituite sono
+// quelle del lambda scelto. Errore se la GCV non e' definita per nessun lambda della griglia
+HeteroSRPDEResults run_hetero9_srpde(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                                     const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                                     const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                                     const vector_t& y, const vector_t& u,
+                                     const std::vector<double>& lambda_seq, const ModelConfig& cfg) {
+
+    check_zero_forcing(u, "run_hetero9_srpde");
+    const auto [init_sigma_sq_p, init_sigma_sq_a] = xu_initial_variances(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_seq, cfg);
+
+    HeteroSRPDEResults res;
+    vector_t gcv_scores(lambda_seq.size());
+    double best_gcv = std::numeric_limits<double>::max();  // valore di compute_support_gcv se la GCV non e' definita
+    for (size_t idx = 0; idx < lambda_seq.size(); ++idx) {
+        HeteroSRPDEResults fit = xu_fpirls(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_seq[idx],
+                                           init_sigma_sq_p, init_sigma_sq_a, cfg);
+        gcv_scores[idx] = compute_support_gcv(n_points, n_areal, n_dofs, cfg.domain_area, D_matrix, Psi, R1, R0, y, u,
+                                              lambda_seq[idx], fit.sigma_sq_p / fit.sigma_sq_A, cfg.random_seed_p, cfg.random_seed_A);
+        if (gcv_scores[idx] < best_gcv) {
+            best_gcv = gcv_scores[idx];
+            res = std::move(fit);
+        }
+    }
+    if (best_gcv == std::numeric_limits<double>::max()) {
+        throw std::runtime_error("run_hetero9_srpde: the GCV is not defined for any lambda of the grid. Use larger values of lambda.");
+    }
+    warn_lambda_at_edge(res.lambda_opt, lambda_seq, "run_hetero9_srpde");
+
+    // Fit finale a (lambda, rho) scelti
+    weighted_srpde_fit(res, n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, res.lambda_opt, res.sigma_sq_p / res.sigma_sq_A, cfg);
+    res.gcv_scores = gcv_scores;
+    return res;
 }
 
 /***************************************************** I/O *****************************************************/
@@ -889,7 +1022,7 @@ inline void save_fit_results(const std::string& dir_path, const std::string& suf
             write_csv(dir_path + "sigma_sq_p_history" + sfx + ".csv", res.sigma_sq_p_history);
             write_csv(dir_path + "sigma_sq_a_history" + sfx + ".csv", res.sigma_sq_A_history);
         }
-        // Diagnostica del passo delle varianze (solo run_hetero8_srpde)
+        // Diagnostica del passo delle varianze (solo run_hetero8_srpde e run_hetero9_srpde)
         if (!res.rho_history.empty()) {
             write_csv(dir_path + "rho_history" + sfx + ".csv", res.rho_history);
             write_csv(dir_path + "rss_bar_p_history" + sfx + ".csv", res.rss_bar_p_history);
