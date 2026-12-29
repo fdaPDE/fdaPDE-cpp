@@ -27,7 +27,7 @@ struct MethodSpec {
 
 // Colonne di fit_info.csv (fit sui dati completi, fold = 0) e di cv_fold_info.csv (una riga per fold della CV).
 // lambda_at_edge: lambda sul bordo della griglia, con il criterio di warn_lambda_at_edge.
-// Solo hetero9, al lambda scelto: n_iter, converged, rho e il minimo di n_i - edf_i lungo le iterazioni; per gli altri modelli NaN.
+// Solo hetero9 e hetero10, al lambda scelto: n_iter, converged, rho e il minimo di n_i - edf_i lungo le iterazioni; per gli altri modelli NaN.
 // Per i modelli a varianza unica sigma_sq_p = sigma_sq_a = sigma^2
 const std::vector<std::string> fit_info_colnames = {
     "fold", "n_p_train", "n_a_train", "n_p_test", "n_a_test", "lambda", "lambda_at_edge",
@@ -46,7 +46,7 @@ vector_t fit_info_row(unsigned int fold, unsigned int n_p_train, unsigned int n_
     row.head(10) << fold, n_p_train, n_a_train, n_p_test, n_a_test, lambda, lambda_at_edge(lambda, lambda_seq),
                     nan, nan, res.sigma_sq_p;
     row[10] = res.sigma_sq_A;
-    if (method == "hetero9") {
+    if (method == "hetero9" || method == "hetero10") {
         const double min_rdf_p = *std::min_element(res.rdf_p_history.begin(), res.rdf_p_history.end());
         const double min_rdf_a = *std::min_element(res.rdf_a_history.begin(), res.rdf_a_history.end());
         // convergenza: l'iterazione si ferma prima di max_iter se il criterio relativo e' soddisfatto oppure se n_i - edf_i <= 0;
@@ -117,14 +117,15 @@ int run_pm10_cosp() {
     cfg.random_seed = 37;
     cfg.random_seed_p = 17;
     cfg.random_seed_A = 23;
-    cfg.tol = 1e-4;              // hetero9: tolleranza relativa delta sulle varianze; hetero: tolleranza sulla funzione obiettivo
+    cfg.tol = 1e-4;              // hetero9 e hetero10: tolleranza relativa delta sulle varianze; hetero: tolleranza sulla funzione obiettivo
     cfg.max_iter = 50;
     cfg.verbose = false;
     cfg.init_with_residuals = false;
 
     // ==================== 4. SELEZIONE MODELLI E GRIGLIA GCV ===================
 
-    const bool hetero9_fit    = true;
+    const bool hetero9_fit    = false;
+    const bool hetero10_fit   = true;
     const bool naive_fit      = false;
     const bool only_point_fit = false;
     const bool only_area_fit  = false;
@@ -135,10 +136,11 @@ int run_pm10_cosp() {
     const std::pair<double, double> lasco_bounds_default = {-8.0, 2.0};
     const double lasco_step_default = 0.50;
     const double fine_step_default  = 0.05;
-    const double fine_step_hetero9  = 0.10;
+    const double fine_step_hetero   = 0.10;  // hetero9 e hetero10
 
     std::map<std::string, std::pair<double, double>> fine_bounds_gcv = {
         {"hetero9",    {-8.0, -1.0}},
+        {"hetero10",   {-8.0, -1.0}},
         {"naive",      {-8.0, -1.0}},
         {"only_point", {-8.0, -1.0}},
         {"only_area",  {-8.0, -1.0}}
@@ -146,6 +148,7 @@ int run_pm10_cosp() {
 
     std::vector<MethodSpec> methods = {
         {"hetero9",    hetero9_fit},
+        {"hetero10",   hetero10_fit},
         {"naive",      naive_fit},
         {"only_point", only_point_fit},
         {"only_area",  only_area_fit}
@@ -209,6 +212,8 @@ int run_pm10_cosp() {
         std::cout << "\nRunning model: " << m.name << " (GCV)..." << std::endl;
         std::string out_dir = results_dir + m.name + "/";
         ensure_dir(out_dir);
+        const bool is_hetero = (m.name == "hetero9" || m.name == "hetero10");
+        auto run_hetero = (m.name == "hetero9") ? run_hetero9_srpde : run_hetero10_srpde;
         bool is_single_variance = (m.name == "naive" || m.name == "only_point" || m.name == "only_area");
 
         double best_lambda = 0.0;
@@ -217,12 +222,12 @@ int run_pm10_cosp() {
             lambda_seq = build_log10_seq(lasco_bounds_default.first, lasco_bounds_default.second, lasco_step_default);
         } else {
             auto bounds = fine_bounds_gcv.at(m.name);
-            lambda_seq = build_log10_seq(bounds.first, bounds.second, m.name == "hetero9" ? fine_step_hetero9 : fine_step_default);
+            lambda_seq = build_log10_seq(bounds.first, bounds.second, is_hetero ? fine_step_hetero : fine_step_default);
         }
 
-        if (m.name == "hetero9") {
+        if (is_hetero) {
             auto t_start = std::chrono::high_resolution_clock::now();
-            auto res = run_hetero9_srpde(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_seq, cfg);
+            auto res = run_hetero(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_seq, cfg);
             auto t_end = std::chrono::high_resolution_clock::now();
             double elapsed_s = std::chrono::duration<double>(t_end - t_start).count();
 
@@ -338,8 +343,8 @@ int run_pm10_cosp() {
                 Psi_tr.setFromTriplets(triplets_Psi_tr.begin(), triplets_Psi_tr.end());
 
                 vector_t f_fold;
-                if (m.name == "hetero9") {
-                    auto res_fold = run_hetero9_srpde(n_p_tr, n_a_tr, n_dofs, D_tr, Psi_tr, R1, R0, y_tr, u, lambda_seq, cfg);
+                if (is_hetero) {
+                    auto res_fold = run_hetero(n_p_tr, n_a_tr, n_dofs, D_tr, Psi_tr, R1, R0, y_tr, u, lambda_seq, cfg);
                     f_fold = res_fold.f;
                     cv_fold_info.row(k - 1) = fit_info_row(k, n_p_tr, n_a_tr, idx_p_test.size(), idx_a_test.size(), m.name,
                                                            res_fold, res_fold.lambda_opt, lambda_seq, cfg).transpose();

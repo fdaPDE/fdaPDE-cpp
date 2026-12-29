@@ -52,7 +52,7 @@ int test_2() {
     cfg.random_seed = 37;
     cfg.random_seed_p = 17;
     cfg.random_seed_A = 23;
-    cfg.tol = 1e-4;              // hetero8 e hetero9: tolleranza relativa delta sulle varianze; hetero: tolleranza sulla funzione obiettivo
+    cfg.tol = 1e-4;              // hetero8, hetero9 e hetero10: tolleranza relativa delta sulle varianze; hetero: tolleranza sulla funzione obiettivo
     cfg.max_iter = 50;
     cfg.verbose = false;
     cfg.init_with_residuals = init_with_residuals;
@@ -62,7 +62,8 @@ int test_2() {
 
     const bool hetero_fit     = false;
     const bool hetero8_fit    = false;
-    const bool hetero9_fit    = true;
+    const bool hetero9_fit    = false;
+    const bool hetero10_fit   = true;
     const bool naive_fit      = false;
     const bool only_point_fit = false;
     const bool only_area_fit  = false;
@@ -94,6 +95,7 @@ int test_2() {
         {"hetero",     {-8.0,  -1.0}},
         {"hetero8",    {-8.0,  -1.0}},
         {"hetero9",    {-8.0,  -1.0}},
+        {"hetero10",   {-8.0,  -1.0}},
         {"naive",      {-8.0,  -1.0}},
         {"only_point", {-8.0,  -1.0}},
         {"only_area",  {-8.0,  -1.0}}
@@ -105,6 +107,7 @@ int test_2() {
         {"hetero",     hetero_fit},
         {"hetero8",    hetero8_fit},
         {"hetero9",    hetero9_fit},
+        {"hetero10",   hetero10_fit},
         {"naive",      naive_fit},
         {"only_point", only_point_fit},
         {"only_area",  only_area_fit}
@@ -199,7 +202,7 @@ int test_2() {
                 lambda_seq = build_log10_seq(bounds.first, bounds.second, fine_step_default);
             }
 
-            if (m.name == "hetero8" || m.name == "hetero9") {
+            if (m.name == "hetero8" || m.name == "hetero9" || m.name == "hetero10") {
 
                 auto t_start = std::chrono::high_resolution_clock::now();
                 std::vector<double> final_lambda_seq;
@@ -211,7 +214,8 @@ int test_2() {
                                                cfg, final_lambda_seq,
                                                gcv_fixed_grid ? lambda_seq : std::vector<double>{});
                 } else {
-                    res_xu = run_hetero9_srpde(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_seq, cfg);
+                    auto run_model = (m.name == "hetero9") ? run_hetero9_srpde : run_hetero10_srpde;
+                    res_xu = run_model(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_seq, cfg);
                     final_lambda_seq = lambda_seq;
                 }
 
@@ -223,7 +227,7 @@ int test_2() {
                 write_csv(out_dir + "gcv_scores_" + gcv_seq_type + ".csv", res_xu.gcv_scores);
                 save_scalar(out_dir + "lambda_opt_" + tag + ".csv", res_xu.lambda_opt);
                 if (m.name == "hetero8") write_csv(out_dir + "lambda_history_gcv.csv", res_xu.lambda_history);
-                save_scalar(out_dir + "time_" + tag + ".csv", elapsed_s);  // per hetero8 e hetero9 questo e' il tempo totale.
+                save_scalar(out_dir + "time_" + tag + ".csv", elapsed_s);  // per hetero8, hetero9 e hetero10 questo e' il tempo totale.
 
                 save_fit_results(out_dir, "gcv", res_xu, false);
 

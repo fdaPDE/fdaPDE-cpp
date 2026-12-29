@@ -1,8 +1,8 @@
 #ifndef MY_FUN_H
 #define MY_FUN_H
 
-// Riferimenti nei commenti: "report" = point_areal_srpde_support_gcv_report (run_hetero9_srpde),
-// "report Xu" = point_areal_srpde_xu_report (run_hetero8_srpde)
+// Riferimenti nei commenti: "report" = srpde_hetero9_report (run_hetero9_srpde), "report hetero10" = srpde_hetero10_report
+// (run_hetero10_srpde), "report Xu" = srpde_xu_report (run_hetero8_srpde)
 
 #include <fdaPDE/fdapde.h>
 
@@ -342,6 +342,44 @@ inline double compute_support_gcv(unsigned int n_points, unsigned int n_areal, u
     return (RSS_p / std::pow(dor_p / n_points, 2) + RSS_a / std::pow(dor_a / n_areal, 2)) / (n_points + n_areal);
 }
 
+// GCV del modello a effetti misti equivalente (report hetero10, eq. gcv): GCV(lambda | rho) = n ||W D r||^2 / [tr{W D (I - S)}]^2,
+// con W = diag(I, rho I) e D = diag(I, D_a), cioe'
+// n [sum_i r_i^2 + rho^2 sum_j |B_j|^2 r_j^2] / [n_p - tr S_pp + rho (sum_j |B_j| - tr(D_a S_aa))]^2
+inline double compute_mixed_gcv(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                                double domain_area, const sparse_matrix_t& D_matrix,
+                                const sparse_matrix_t& Psi, const sparse_matrix_t& R1,
+                                const sparse_matrix_t& R0, const vector_t& y, const vector_t& u,
+                                double lambda, double rho, unsigned int random_seed_p, unsigned int random_seed_A) {
+
+    const sparse_matrix_t W = build_block_W(n_points, n_areal, domain_area, 1.0, rho);
+
+    SparseBlockMatrix<double, 2, 2> A(-Psi.transpose() * D_matrix * W * Psi, lambda * R1.transpose(), R1, R0);
+    Eigen::SparseLU<sparse_matrix_t> invA(A);
+    check_factorization(invA, "compute_mixed_gcv", lambda);
+
+    vector_t rhs = vector_t::Zero(2 * n_dofs);
+    rhs.topRows(n_dofs) = -Psi.transpose() * D_matrix * W * y;
+    rhs.bottomRows(n_dofs) = u;
+
+    // ||W D r||^2, con i residui non corretti r = (I - S) y
+    const vector_t D_r = D_matrix * (y - Psi * invA.solve(rhs).topRows(n_dofs));
+    const double num = D_r.head(n_points).squaredNorm() + rho * rho * D_r.tail(n_areal).squaredNorm();
+
+    // tr{W D (I - S)}: le tracce dei blocchi di D S si calcolano con edf, perche' D S = (D Psi) N_lambda^{-1} (D Psi)^T W
+    const sparse_matrix_t D_Psi = D_matrix * Psi;
+    sparse_matrix_t Id(n_points + n_areal, n_points + n_areal);
+    Id.setIdentity();
+    const double tr_DS_p = edf(Id, W, D_Psi, n_dofs, invA, EdfTarget::Points, n_points, 100, random_seed_p);
+    const double tr_DS_a = edf(Id, W, D_Psi, n_dofs, invA, EdfTarget::Areal, n_points, 100, random_seed_A);
+    const double den = n_points - tr_DS_p + rho * (D_matrix.diagonal().tail(n_areal).sum() - tr_DS_a);
+    if (!(den > 0.0)) {
+        std::cout << "  WARNING compute_mixed_gcv: GCV not defined at lambda = " << lambda << " (tr{WD(I - S)} = " << den << ")" << std::endl;
+        return std::numeric_limits<double>::max();
+    }
+
+    return (n_points + n_areal) * num / (den * den);
+}
+
 // Errore se il forcing u non e' nullo: la correzione del bias dei residui (xu_variance_step) vale solo per u = 0
 // (report Xu, Section 4.1)
 inline void check_zero_forcing(const vector_t& u, const std::string& caller) {
@@ -350,7 +388,7 @@ inline void check_zero_forcing(const vector_t& u, const std::string& caller) {
     }
 }
 
-// Errore se n_i - edf_i <= 0. Il valore esatto e' sempre >= 0 (report, Proposition 3; report Xu, Proposition 2)
+// Errore se n_i - edf_i <= 0. Il valore esatto e' sempre >= 0 (report, Proposition 4; report Xu, Proposition 2)
 // e vale 0 solo se il supporto i e' interpolato. Salvo arrotondamenti, la stima di Hutchinson di edf_i non supera n_i per
 // i punti e per aree tutte uguali; con aree diverse puo' superarlo quando n_i - edf_i e' sotto l'errore Monte Carlo
 inline void check_rdf(double rdf, const std::string& name, double lambda, double rho) {
@@ -399,7 +437,7 @@ struct HeteroSRPDEResults {
     double lambda_opt = 0.0;
     vector_t gcv_scores = {};
     std::vector<double> lambda_history = {};
-    // Diagnostica del passo delle varianze di run_hetero8_srpde e run_hetero9_srpde, una voce per iterazione (report Xu, Section 4)
+    // Diagnostica del passo delle varianze di run_hetero8_srpde, run_hetero9_srpde e run_hetero10_srpde, una voce per iterazione (report Xu, Section 4)
     std::vector<double> rho_history = {};        // rho aggiornato
     std::vector<double> rss_bar_p_history = {};  // r_bar^(p)T r_bar^(p)
     std::vector<double> rss_bar_a_history = {};  // r_bar^(a)T D_a r_bar^(a)
@@ -422,7 +460,7 @@ struct ModelConfig {
     unsigned int random_seed_p = 17;
     unsigned int random_seed_A = 23;
     unsigned int random_seed = 37;
-    double tol = 1e-4;            // run_hetero8_srpde e run_hetero9_srpde: tolleranza RELATIVA delta, max_i |sigma_i^2(k+1) - sigma_i^2(k)| / sigma_i^2(k) <= delta;
+    double tol = 1e-4;            // run_hetero8_srpde, run_hetero9_srpde e run_hetero10_srpde: tolleranza RELATIVA delta, max_i |sigma_i^2(k+1) - sigma_i^2(k)| / sigma_i^2(k) <= delta;
                                   // run_hetero_srpde: tolleranza assoluta sulla funzione obiettivo
     unsigned int max_iter = 50;
     bool verbose = false;
@@ -923,7 +961,7 @@ inline matrix_t xu_rho_map(unsigned int n_points, unsigned int n_areal, unsigned
     return out;
 }
 
-/*************************** FPIRLS A LAMBDA FISSATO, LAMBDA CON LA GCV: run_hetero9_srpde ***************************/
+/**************** FPIRLS A LAMBDA FISSATO, LAMBDA CON LA GCV: run_hetero9_srpde, run_hetero10_srpde ****************/
 
 // FPIRLS a lambda fissato: a ogni iterazione il fit SRPDE pesato con il rho corrente e l'aggiornamento delle varianze con il
 // passo delle varianze (xu_variance_step), fino alla convergenza delle varianze (variazione relativa <= cfg.tol).
@@ -946,7 +984,7 @@ inline HeteroSRPDEResults xu_fpirls(unsigned int n_points, unsigned int n_areal,
         res.n_iter++;
 
         if (vs.rdf_p <= 0.0 || vs.rdf_a <= 0.0) {
-            std::cout << "  WARNING run_hetero9_srpde: n_i - edf_i <= 0 at lambda = " << lambda << " (n_p - edf_p = "
+            std::cout << "  WARNING xu_fpirls: n_i - edf_i <= 0 at lambda = " << lambda << " (n_p - edf_p = "
                       << vs.rdf_p << ", n_a - edf_a = " << vs.rdf_a << ")" << std::endl;
             return res;
         }
@@ -959,46 +997,65 @@ inline HeteroSRPDEResults xu_fpirls(unsigned int n_points, unsigned int n_areal,
     }
 
     if (!converged) {
-        std::cout << "  WARNING run_hetero9_srpde: no convergence in " << cfg.max_iter << " iterations at lambda = " << lambda
+        std::cout << "  WARNING xu_fpirls: no convergence in " << cfg.max_iter << " iterations at lambda = " << lambda
                   << " (relative tolerance " << cfg.tol << ")" << std::endl;
     }
     return res;
 }
 
-// Hetero (v9): per ogni lambda di lambda_seq un FPIRLS a lambda fissato, con le stesse varianze iniziali; lambda minimizza la
-// GCV per supporto (compute_support_gcv) con il rho a convergenza dell'FPIRLS (report, Section 5). Le storie restituite sono
-// quelle del lambda scelto. Errore se la GCV non e' definita per nessun lambda della griglia
-HeteroSRPDEResults run_hetero9_srpde(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
-                                     const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
-                                     const sparse_matrix_t& R1, const sparse_matrix_t& R0,
-                                     const vector_t& y, const vector_t& u,
-                                     const std::vector<double>& lambda_seq, const ModelConfig& cfg) {
+// Per ogni lambda di lambda_seq un FPIRLS a lambda fissato, con le stesse varianze iniziali; lambda minimizza gcv_criterion con
+// il rho a convergenza dell'FPIRLS (report, Section 6; report hetero10, Section 6). Le storie restituite sono quelle del lambda
+// scelto. Errore se la GCV non e' definita per nessun lambda della griglia
+inline HeteroSRPDEResults xu_fpirls_gcv(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                                        const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                                        const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                                        const vector_t& y, const vector_t& u,
+                                        const std::vector<double>& lambda_seq, const ModelConfig& cfg,
+                                        decltype(&compute_support_gcv) gcv_criterion, const std::string& caller) {
 
-    check_zero_forcing(u, "run_hetero9_srpde");
+    check_zero_forcing(u, caller);
     const auto [init_sigma_sq_p, init_sigma_sq_a] = xu_initial_variances(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_seq, cfg);
 
     HeteroSRPDEResults res;
     vector_t gcv_scores(lambda_seq.size());
-    double best_gcv = std::numeric_limits<double>::max();  // valore di compute_support_gcv se la GCV non e' definita
+    double best_gcv = std::numeric_limits<double>::max();  // valore di gcv_criterion se la GCV non e' definita
     for (size_t idx = 0; idx < lambda_seq.size(); ++idx) {
         HeteroSRPDEResults fit = xu_fpirls(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_seq[idx],
                                            init_sigma_sq_p, init_sigma_sq_a, cfg);
-        gcv_scores[idx] = compute_support_gcv(n_points, n_areal, n_dofs, cfg.domain_area, D_matrix, Psi, R1, R0, y, u,
-                                              lambda_seq[idx], fit.sigma_sq_p / fit.sigma_sq_A, cfg.random_seed_p, cfg.random_seed_A);
+        gcv_scores[idx] = gcv_criterion(n_points, n_areal, n_dofs, cfg.domain_area, D_matrix, Psi, R1, R0, y, u,
+                                        lambda_seq[idx], fit.sigma_sq_p / fit.sigma_sq_A, cfg.random_seed_p, cfg.random_seed_A);
         if (gcv_scores[idx] < best_gcv) {
             best_gcv = gcv_scores[idx];
             res = std::move(fit);
         }
     }
     if (best_gcv == std::numeric_limits<double>::max()) {
-        throw std::runtime_error("run_hetero9_srpde: the GCV is not defined for any lambda of the grid. Use larger values of lambda.");
+        throw std::runtime_error(caller + ": the GCV is not defined for any lambda of the grid. Use larger values of lambda.");
     }
-    warn_lambda_at_edge(res.lambda_opt, lambda_seq, "run_hetero9_srpde");
+    warn_lambda_at_edge(res.lambda_opt, lambda_seq, caller);
 
     // Fit finale a (lambda, rho) scelti
     weighted_srpde_fit(res, n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, res.lambda_opt, res.sigma_sq_p / res.sigma_sq_A, cfg);
     res.gcv_scores = gcv_scores;
     return res;
+}
+
+// Hetero (v9): FPIRLS a lambda fissato, lambda scelto con la GCV per supporto
+HeteroSRPDEResults run_hetero9_srpde(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                                     const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                                     const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                                     const vector_t& y, const vector_t& u,
+                                     const std::vector<double>& lambda_seq, const ModelConfig& cfg) {
+    return xu_fpirls_gcv(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_seq, cfg, compute_support_gcv, "run_hetero9_srpde");
+}
+
+// Hetero (v10): come run_hetero9_srpde, con lambda scelto con la GCV del modello a effetti misti equivalente
+HeteroSRPDEResults run_hetero10_srpde(unsigned int n_points, unsigned int n_areal, unsigned int n_dofs,
+                                      const sparse_matrix_t& D_matrix, const sparse_matrix_t& Psi,
+                                      const sparse_matrix_t& R1, const sparse_matrix_t& R0,
+                                      const vector_t& y, const vector_t& u,
+                                      const std::vector<double>& lambda_seq, const ModelConfig& cfg) {
+    return xu_fpirls_gcv(n_points, n_areal, n_dofs, D_matrix, Psi, R1, R0, y, u, lambda_seq, cfg, compute_mixed_gcv, "run_hetero10_srpde");
 }
 
 /***************************************************** I/O *****************************************************/
@@ -1022,7 +1079,7 @@ inline void save_fit_results(const std::string& dir_path, const std::string& suf
             write_csv(dir_path + "sigma_sq_p_history" + sfx + ".csv", res.sigma_sq_p_history);
             write_csv(dir_path + "sigma_sq_a_history" + sfx + ".csv", res.sigma_sq_A_history);
         }
-        // Diagnostica del passo delle varianze (solo run_hetero8_srpde e run_hetero9_srpde)
+        // Diagnostica del passo delle varianze (solo run_hetero8_srpde, run_hetero9_srpde e run_hetero10_srpde)
         if (!res.rho_history.empty()) {
             write_csv(dir_path + "rho_history" + sfx + ".csv", res.rho_history);
             write_csv(dir_path + "rss_bar_p_history" + sfx + ".csv", res.rss_bar_p_history);
